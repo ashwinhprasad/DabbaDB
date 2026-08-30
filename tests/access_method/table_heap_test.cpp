@@ -242,3 +242,179 @@ TEST_F(TableHeapTest, FilterRowsByPredicateWhileScanning) {
     }
     EXPECT_EQ(matching, (std::vector<int32_t>{6, 7, 8, 9}));
 }
+
+// ─── VARCHAR tests ────────────────────────────────────────────────────────────
+
+TEST_F(TableHeapTest, InsertAndGetRowsWithVarChar) {
+    auto schema_result = Schema::create({
+        Column{"id", ColumnType::INT32, 0},
+        Column{"name", ColumnType::VARCHAR, 50},
+        Column{"email", ColumnType::VARCHAR, 100},
+    });
+    ASSERT_TRUE(schema_result.isOk()) << schema_result.error().message;
+
+    auto create_result = TableHeap::create(*bpm_, schema_result.take());
+    ASSERT_TRUE(create_result.isOk()) << create_result.error().message;
+    TableHeap heap = create_result.take();
+
+    // Insert rows with different VARCHAR lengths
+    std::vector<Row> rows = {
+        Row(std::vector<Value>{int32_t{1}, std::string{"Alice"}, std::string{"alice@example.com"}}),
+        Row(std::vector<Value>{int32_t{2}, std::string{"Bob"}, std::string{"bob@test.org"}}),
+        Row(std::vector<Value>{int32_t{3}, std::string{""}, std::string{""}}), // empty strings
+        Row(std::vector<Value>{int32_t{4}, std::string(50, 'x'), std::string(100, 'y')}), // max length
+    };
+
+    std::vector<RID> rids;
+    for (const auto& row : rows) {
+        auto insert_result = heap.insertRow(row);
+        ASSERT_TRUE(insert_result.isOk()) << insert_result.error().message;
+        rids.push_back(insert_result.take());
+    }
+
+    // Verify we can retrieve all rows correctly
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        auto get_result = heap.getRow(rids[i]);
+        ASSERT_TRUE(get_result.isOk()) << get_result.error().message;
+        EXPECT_EQ(get_result.value(), rows[i]);
+    }
+}
+
+TEST_F(TableHeapTest, VarCharSlotReuseAfterDeletion) {
+    auto schema_result = Schema::create({
+        Column{"id", ColumnType::INT32, 0},
+        Column{"data", ColumnType::VARCHAR, 100},
+    });
+    ASSERT_TRUE(schema_result.isOk());
+
+    auto heap_result = TableHeap::create(*bpm_, schema_result.take());
+    ASSERT_TRUE(heap_result.isOk());
+    TableHeap heap = heap_result.take();
+
+    // Insert a row with a long VARCHAR
+    Row long_row(std::vector<Value>{int32_t{1}, std::string(80, 'a')});
+    RID long_rid = heap.insertRow(long_row).take();
+
+    // Insert a row with a short VARCHAR
+    Row short_row(std::vector<Value>{int32_t{2}, std::string{"short"}});
+    RID short_rid = heap.insertRow(short_row).take();
+
+    // Delete the long row
+    ASSERT_TRUE(heap.deleteRow(long_rid).isOk());
+
+    // Insert a new row with medium length - should reuse the long row's slot
+    Row medium_row(std::vector<Value>{int32_t{3}, std::string(50, 'b')});
+    RID medium_rid = heap.insertRow(medium_row).take();
+
+    // The slot should be reused (same page and slot number)
+    EXPECT_EQ(medium_rid.page_id, long_rid.page_id);
+    EXPECT_EQ(medium_rid.slot_num, long_rid.slot_num);
+
+    // Verify the medium row is correct
+    auto get_result = heap.getRow(medium_rid);
+    ASSERT_TRUE(get_result.isOk());
+    EXPECT_EQ(get_result.value(), medium_row);
+
+    // Short row should still be intact
+    get_result = heap.getRow(short_rid);
+    ASSERT_TRUE(get_result.isOk());
+    EXPECT_EQ(get_result.value(), short_row);
+}
+
+TEST_F(TableHeapTest, VarCharRowTooLargeForSlotNotReused) {
+    auto schema_result = Schema::create({
+        Column{"id", ColumnType::INT32, 0},
+        Column{"data", ColumnType::VARCHAR, 100},
+    });
+    ASSERT_TRUE(schema_result.isOk());
+
+    auto heap_result = TableHeap::create(*bpm_, schema_result.take());
+    ASSERT_TRUE(heap_result.isOk());
+    TableHeap heap = heap_result.take();
+
+    // Insert and delete a row with short VARCHAR
+    Row short_row(std::vector<Value>{int32_t{1}, std::string(10, 'a')});
+    RID short_rid = heap.insertRow(short_row).take();
+    ASSERT_TRUE(heap.deleteRow(short_rid).isOk());
+
+    // Try to insert a row with longer VARCHAR - won't fit in the deleted slot
+    Row long_row(std::vector<Value>{int32_t{2}, std::string(50, 'b')});
+    RID long_rid = heap.insertRow(long_row).take();
+
+    // Should get a different slot (can't reuse the short one)
+    EXPECT_NE(long_rid.slot_num, short_rid.slot_num);
+
+    // Verify the row is correct
+    auto get_result = heap.getRow(long_rid);
+    ASSERT_TRUE(get_result.isOk());
+    EXPECT_EQ(get_result.value(), long_row);
+}
+
+TEST_F(TableHeapTest, ScanTableWithVarCharRows) {
+    auto schema_result = Schema::create({
+        Column{"id", ColumnType::INT32, 0},
+        Column{"name", ColumnType::VARCHAR, 50},
+    });
+    ASSERT_TRUE(schema_result.isOk());
+
+    auto heap_result = TableHeap::create(*bpm_, schema_result.take());
+    ASSERT_TRUE(heap_result.isOk());
+    TableHeap heap = heap_result.take();
+
+    // Insert multiple rows with varying lengths
+    for (int i = 0; i < 20; ++i) {
+        std::string name = "user_" + std::to_string(i);
+        Row row(std::vector<Value>{int32_t{i}, name});
+        ASSERT_TRUE(heap.insertRow(row).isOk());
+    }
+
+    // Scan all rows
+    std::vector<int32_t> ids_seen;
+    for (auto it = heap.begin(); it.isValid(); it.next()) {
+        auto row_result = it.row();
+        ASSERT_TRUE(row_result.isOk()) << row_result.error().message;
+        ids_seen.push_back(std::get<int32_t>(row_result.value().get(0)));
+    }
+
+    ASSERT_EQ(ids_seen.size(), 20u);
+    for (int i = 0; i < 20; ++i) {
+        EXPECT_EQ(ids_seen[static_cast<std::size_t>(i)], i);
+    }
+}
+
+TEST_F(TableHeapTest, ReopenTableWithVarCharPreservesData) {
+    auto schema_result = Schema::create({
+        Column{"id", ColumnType::INT32, 0},
+        Column{"description", ColumnType::VARCHAR, 200},
+    });
+    ASSERT_TRUE(schema_result.isOk());
+
+    auto heap_result = TableHeap::create(*bpm_, schema_result.take());
+    ASSERT_TRUE(heap_result.isOk());
+    TableHeap heap = heap_result.take();
+    const LogicalPageId table_id = heap.tableId();
+
+    // Insert some VARCHAR rows
+    std::vector<Row> rows = {
+        Row(std::vector<Value>{int32_t{1}, std::string{"Short"}}),
+        Row(std::vector<Value>{int32_t{2}, std::string(150, 'x')}),
+        Row(std::vector<Value>{int32_t{3}, std::string{""}}),
+    };
+
+    std::vector<RID> rids;
+    for (const auto& row : rows) {
+        rids.push_back(heap.insertRow(row).take());
+    }
+
+    // Reopen the table
+    auto reopen_result = TableHeap::open(*bpm_, table_id);
+    ASSERT_TRUE(reopen_result.isOk()) << reopen_result.error().message;
+    TableHeap reopened = reopen_result.take();
+
+    // Verify all rows are still there and correct
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        auto get_result = reopened.getRow(rids[i]);
+        ASSERT_TRUE(get_result.isOk()) << get_result.error().message;
+        EXPECT_EQ(get_result.value(), rows[i]);
+    }
+}

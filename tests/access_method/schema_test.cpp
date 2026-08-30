@@ -131,3 +131,145 @@ TEST(RowTest, WrongValueTypeIsRejected) {
     ASSERT_TRUE(result.isErr());
     EXPECT_EQ(result.error().code, Error::Code::InvalidRow);
 }
+
+// ─── VARCHAR tests ────────────────────────────────────────────────────────────
+
+TEST(SchemaTest, AcceptsVarCharColumnWithNonzeroLength) {
+    auto result = Schema::create({Column{"name", ColumnType::VARCHAR, 100}});
+    ASSERT_TRUE(result.isOk()) << result.error().message;
+    Schema schema = result.take();
+    
+    EXPECT_EQ(schema.columnCount(), 1u);
+    EXPECT_TRUE(schema.hasVariableLengthColumns());
+    // VARCHAR(100) has max size of 102 bytes (2-byte length prefix + 100 data).
+    EXPECT_EQ(schema.rowSize(), 102u);
+}
+
+TEST(SchemaTest, RejectsVarCharColumnWithZeroLength) {
+    auto result = Schema::create({Column{"name", ColumnType::VARCHAR, 0}});
+    ASSERT_TRUE(result.isErr());
+    EXPECT_EQ(result.error().code, Error::Code::SchemaInvalid);
+}
+
+TEST(SchemaTest, MixedFixedAndVariableLengthColumns) {
+    auto result = Schema::create({
+        Column{"id", ColumnType::INT32, 0},
+        Column{"name", ColumnType::VARCHAR, 50},
+        Column{"email", ColumnType::VARCHAR, 100},
+        Column{"age", ColumnType::INT32, 0},
+    });
+    ASSERT_TRUE(result.isOk()) << result.error().message;
+    Schema schema = result.take();
+    
+    EXPECT_EQ(schema.columnCount(), 4u);
+    EXPECT_TRUE(schema.hasVariableLengthColumns());
+    // 4 (INT32) + 52 (VARCHAR(50)) + 102 (VARCHAR(100)) + 4 (INT32) = 162
+    EXPECT_EQ(schema.rowSize(), 162u);
+}
+
+TEST(RowTest, VarCharSerializeThenDeserializeRoundTrips) {
+    auto schema_result = Schema::create({
+        Column{"id", ColumnType::INT32, 0},
+        Column{"name", ColumnType::VARCHAR, 50},
+        Column{"email", ColumnType::VARCHAR, 100},
+    });
+    ASSERT_TRUE(schema_result.isOk()) << schema_result.error().message;
+    Schema schema = schema_result.take();
+    
+    Row row(std::vector<Value>{int32_t{42}, std::string{"alice"}, std::string{"alice@example.com"}});
+
+    std::vector<std::byte> buffer(schema.rowSize());
+    auto serialize_result = row.serialize(schema, buffer.data());
+    ASSERT_TRUE(serialize_result.isOk()) << serialize_result.error().message;
+    uint32_t actual_size = serialize_result.take();
+    
+    // Actual size should be: 4 (id) + 2 (length) + 5 (alice) + 2 (length) + 17 (alice@example.com) = 30
+    EXPECT_EQ(actual_size, 30u);
+
+    auto deserialize_result = Row::deserialize(schema, buffer.data());
+    ASSERT_TRUE(deserialize_result.isOk()) << deserialize_result.error().message;
+    Row round_tripped = deserialize_result.take();
+
+    EXPECT_EQ(round_tripped, row);
+}
+
+TEST(RowTest, VarCharEmptyStringRoundTrips) {
+    auto schema_result = Schema::create({
+        Column{"id", ColumnType::INT32, 0},
+        Column{"name", ColumnType::VARCHAR, 50},
+    });
+    ASSERT_TRUE(schema_result.isOk()) << schema_result.error().message;
+    Schema schema = schema_result.take();
+    
+    Row row(std::vector<Value>{int32_t{1}, std::string{""}});
+
+    std::vector<std::byte> buffer(schema.rowSize());
+    auto serialize_result = row.serialize(schema, buffer.data());
+    ASSERT_TRUE(serialize_result.isOk());
+    uint32_t actual_size = serialize_result.take();
+    
+    // Actual size: 4 (id) + 2 (length prefix) + 0 (empty string) = 6
+    EXPECT_EQ(actual_size, 6u);
+
+    auto deserialize_result = Row::deserialize(schema, buffer.data());
+    ASSERT_TRUE(deserialize_result.isOk());
+    EXPECT_EQ(deserialize_result.value(), row);
+}
+
+TEST(RowTest, VarCharMaxLengthStringRoundTrips) {
+    auto schema_result = Schema::create({Column{"data", ColumnType::VARCHAR, 100}});
+    ASSERT_TRUE(schema_result.isOk());
+    Schema schema = schema_result.take();
+    
+    std::string max_string(100, 'x');
+    Row row(std::vector<Value>{max_string});
+
+    std::vector<std::byte> buffer(schema.rowSize());
+    auto serialize_result = row.serialize(schema, buffer.data());
+    ASSERT_TRUE(serialize_result.isOk());
+    uint32_t actual_size = serialize_result.take();
+    
+    // Actual size: 2 (length) + 100 (data) = 102
+    EXPECT_EQ(actual_size, 102u);
+
+    auto deserialize_result = Row::deserialize(schema, buffer.data());
+    ASSERT_TRUE(deserialize_result.isOk());
+    EXPECT_EQ(std::get<std::string>(deserialize_result.value().get(0)), max_string);
+}
+
+TEST(RowTest, VarCharValueLongerThanMaxLengthIsRejected) {
+    auto schema_result = Schema::create({Column{"name", ColumnType::VARCHAR, 10}});
+    ASSERT_TRUE(schema_result.isOk());
+    Schema schema = schema_result.take();
+    
+    Row row(std::vector<Value>{std::string(11, 'x')}); // 11 chars, max is 10
+
+    std::vector<std::byte> buffer(schema.rowSize());
+    auto result = row.serialize(schema, buffer.data());
+    ASSERT_TRUE(result.isErr());
+    EXPECT_EQ(result.error().code, Error::Code::RecordTooLarge);
+}
+
+TEST(RowTest, MultipleVarCharColumnsWithDifferentLengths) {
+    auto schema_result = Schema::create({
+        Column{"short", ColumnType::VARCHAR, 10},
+        Column{"medium", ColumnType::VARCHAR, 50},
+        Column{"long", ColumnType::VARCHAR, 200},
+    });
+    ASSERT_TRUE(schema_result.isOk());
+    Schema schema = schema_result.take();
+    
+    Row row(std::vector<Value>{std::string{"abc"}, std::string{"hello world"}, std::string{"x"}});
+
+    std::vector<std::byte> buffer(schema.rowSize());
+    auto serialize_result = row.serialize(schema, buffer.data());
+    ASSERT_TRUE(serialize_result.isOk());
+    uint32_t actual_size = serialize_result.take();
+    
+    // 2+3 + 2+11 + 2+1 = 21
+    EXPECT_EQ(actual_size, 21u);
+
+    auto deserialize_result = Row::deserialize(schema, buffer.data());
+    ASSERT_TRUE(deserialize_result.isOk());
+    EXPECT_EQ(deserialize_result.value(), row);
+}

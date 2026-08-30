@@ -22,13 +22,18 @@ namespace access_method::heap_page {
 //   │  Record Data   │  grows backward from the end of the page
 //   └───────────────┘  offset PAGE_SIZE
 //
-// Every record on a given page is the same fixed size (one table = one record
-// size), so a tombstoned slot's offset always points at exactly enough space
-// for a future record and can be reused verbatim — no compaction is ever
-// needed for the fixed-size case this module implements.
+// With variable-length records (VARCHAR), records on the same page can have
+// different sizes. The slot directory tracks each record's actual length.
+// Tombstoned slots preserve their length (indicating available space for reuse)
+// and mark offset with TOMBSTONE_OFFSET_MARKER.
 
 inline constexpr std::size_t HEADER_SIZE = 8;
 inline constexpr std::size_t SLOT_SIZE   = 4;
+
+// Tombstone marker: high bit (bit 15) of the length field.
+// This allows us to preserve both offset and original length when deleting.
+inline constexpr uint16_t TOMBSTONE_FLAG = 0x8000;
+inline constexpr uint16_t LENGTH_MASK    = 0x7FFF;
 
 inline constexpr std::size_t NEXT_PAGE_ID_OFFSET       = 0;
 inline constexpr std::size_t SLOT_COUNT_OFFSET         = 4;
@@ -36,9 +41,14 @@ inline constexpr std::size_t FREE_SPACE_OFFSET_OFFSET  = 6;
 
 struct SlotEntry {
     uint16_t offset = 0;
-    uint16_t length = 0; // 0 means the slot is tombstoned (deleted)
+    uint16_t length = 0; // bit 15 = tombstone flag, bits 0-14 = actual length
 
-    bool isDeleted() const { return length == 0; }
+    // A slot is tombstoned (deleted) if the high bit of length is set.
+    // Both offset and the original length (bits 0-14) are preserved for reuse.
+    bool isDeleted() const { return (length & TOMBSTONE_FLAG) != 0; }
+    
+    // Returns the actual length (without the tombstone flag).
+    uint16_t actualLength() const { return length & LENGTH_MASK; }
 };
 
 // Resets a freshly allocated page to an empty heap page (no records, no next
@@ -57,15 +67,17 @@ std::size_t freeSpaceBytes(const storage::Page& page);
 // Precondition: slot_num < slotCount(page).
 SlotEntry slotAt(const storage::Page& page, uint16_t slot_num);
 
-// Inserts `record_size` bytes from `record`. Reuses a tombstoned slot first
-// (always exactly record_size, by construction); otherwise appends a new slot
-// if there is room. Returns the new slot number, or nullopt if the page has no
-// space for it.
+// Inserts `record_size` bytes from `record`. First tries to reuse a tombstoned
+// slot with sufficient space (important for variable-length records where slots
+// may have different capacities). If no suitable tombstoned slot is found,
+// appends a new slot if there is room. Returns the new slot number, or nullopt
+// if the page has no space for it.
 std::optional<uint16_t> insertRecord(storage::Page& page, const std::byte* record,
                                       uint16_t record_size);
 
-// Tombstones a slot (keeps its offset, zeroes its length). Returns false if
-// slot_num is out of range or already deleted.
+// Tombstones a slot (marks offset with TOMBSTONE_OFFSET_MARKER, preserves
+// length for future reuse). Returns false if slot_num is out of range or
+// already deleted.
 bool deleteRecord(storage::Page& page, uint16_t slot_num);
 
 // Copies `record_size` bytes of slot_num's record into dest. Returns false if

@@ -167,11 +167,11 @@ Result<TableHeap> TableHeap::open(storage::BufferPoolManager& bpm, LogicalPageId
 
 Result<RID> TableHeap::insertRow(const Row& row) {
     std::vector<std::byte> buffer(schema_.rowSize());
-    auto                   serialize_result = row.serialize(schema_, buffer.data());
+    auto serialize_result = row.serialize(schema_, buffer.data());
     if (serialize_result.isErr()) {
         return Result<RID>::err(serialize_result.error());
     }
-    const uint16_t record_size = static_cast<uint16_t>(schema_.rowSize());
+    const uint16_t record_size = static_cast<uint16_t>(serialize_result.take());
 
     for (;;) {
         auto guard_result = bpm_->fetchWrite(last_page_id_);
@@ -197,21 +197,41 @@ Result<RID> TableHeap::insertRow(const Row& row) {
 }
 
 Result<Row> TableHeap::getRow(RID rid) {
+    // RIDs should only reference data pages, not the header page.
+    if (rid.page_id == header_page_id_) {
+        return Result<Row>::err(Error::recordNotFound("RID does not refer to a live row"));
+    }
+
     auto guard_result = bpm_->fetchRead(rid.page_id);
     if (guard_result.isErr()) {
         return Result<Row>::err(guard_result.error());
     }
     auto guard = guard_result.take();
 
-    std::vector<std::byte> buffer(schema_.rowSize());
-    if (!heap_page::readRecord(guard.page(), rid.slot_num, buffer.data(),
-                                static_cast<uint16_t>(schema_.rowSize()))) {
+    // For variable-length records, we need to read the actual stored length
+    // from the slot entry, not the schema's max row size.
+    if (rid.slot_num >= heap_page::slotCount(guard.page())) {
+        return Result<Row>::err(Error::recordNotFound("RID does not refer to a live row"));
+    }
+    heap_page::SlotEntry slot = heap_page::slotAt(guard.page(), rid.slot_num);
+    if (slot.isDeleted()) {
+        return Result<Row>::err(Error::recordNotFound("RID does not refer to a live row"));
+    }
+
+    const uint16_t actual_length = slot.actualLength();
+    std::vector<std::byte> buffer(actual_length);
+    if (!heap_page::readRecord(guard.page(), rid.slot_num, buffer.data(), actual_length)) {
         return Result<Row>::err(Error::recordNotFound("RID does not refer to a live row"));
     }
     return Row::deserialize(schema_, buffer.data());
 }
 
 Result<void> TableHeap::deleteRow(RID rid) {
+    // RIDs should only reference data pages, not the header page.
+    if (rid.page_id == header_page_id_) {
+        return Result<void>::err(Error::recordNotFound("RID does not refer to a live row"));
+    }
+
     auto guard_result = bpm_->fetchWrite(rid.page_id);
     if (guard_result.isErr()) {
         return Result<void>::err(guard_result.error());

@@ -24,23 +24,29 @@ Result<Schema> Schema::create(std::vector<Column> columns) {
             return Result<Schema>::err(
                 Error::schemaInvalid("Duplicate column name '" + column.name + "'"));
         }
-        if (column.type == ColumnType::CHAR && column.length == 0) {
+        if ((column.type == ColumnType::CHAR || column.type == ColumnType::VARCHAR)
+            && column.length == 0) {
             return Result<Schema>::err(Error::schemaInvalid(
-                "CHAR column '" + column.name + "' must have a nonzero length"));
+                "CHAR/VARCHAR column '" + column.name + "' must have a nonzero length"));
         }
-        if (column.type != ColumnType::CHAR && column.length != 0) {
+        if (column.type != ColumnType::CHAR && column.type != ColumnType::VARCHAR
+            && column.length != 0) {
             return Result<Schema>::err(Error::schemaInvalid(
-                "Column '" + column.name + "' is not CHAR but declares a nonzero length"));
+                "Column '" + column.name + "' is not CHAR/VARCHAR but declares a nonzero length"));
         }
     }
 
     Schema schema;
     schema.columns_ = std::move(columns);
     schema.offsets_.reserve(schema.columns_.size());
+    
     uint32_t offset = 0;
     for (const auto& column : schema.columns_) {
         schema.offsets_.push_back(offset);
         offset += column.sizeInBytes();
+        if (column.isVariableLength()) {
+            schema.has_variable_length_columns_ = true;
+        }
     }
     schema.row_size_ = offset;
 

@@ -47,9 +47,16 @@ storage::Result<Row> TableIterator::row() const {
     }
     auto guard = guard_result.take();
 
-    std::vector<std::byte> buffer(schema_->rowSize());
-    if (!heap_page::readRecord(guard.page(), current_slot_, buffer.data(),
-                                static_cast<uint16_t>(schema_->rowSize()))) {
+    // For variable-length records, use the actual stored length from the slot.
+    heap_page::SlotEntry slot = heap_page::slotAt(guard.page(), current_slot_);
+    if (slot.isDeleted()) {
+        return storage::Result<Row>::err(
+            storage::Error::recordNotFound("Iterator is not positioned on a live row"));
+    }
+
+    const uint16_t actual_length = slot.actualLength();
+    std::vector<std::byte> buffer(actual_length);
+    if (!heap_page::readRecord(guard.page(), current_slot_, buffer.data(), actual_length)) {
         return storage::Result<Row>::err(
             storage::Error::recordNotFound("Iterator is not positioned on a live row"));
     }

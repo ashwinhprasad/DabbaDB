@@ -25,7 +25,14 @@ public:
 
     const std::vector<Column>& columns() const { return columns_; }
     std::size_t                columnCount() const { return columns_.size(); }
-    uint32_t                   rowSize() const { return row_size_; }
+    
+    // Maximum byte size of a serialized row. For schemas with variable-length
+    // columns (VARCHAR), this is the upper bound; actual rows may be smaller.
+    // For schemas with only fixed-size columns, this is the exact row size.
+    uint32_t rowSize() const { return row_size_; }
+
+    // True if this schema contains any variable-length columns (VARCHAR).
+    bool hasVariableLengthColumns() const { return has_variable_length_columns_; }
 
     // Byte offset of column `index` within a serialized row.
     // Precondition: index < columnCount().
@@ -34,7 +41,8 @@ public:
 private:
     std::vector<Column>   columns_;
     std::vector<uint32_t> offsets_; // offsets_[i] corresponds to columns_[i]
-    uint32_t               row_size_ = 0;
+    uint32_t              row_size_ = 0;
+    bool                  has_variable_length_columns_ = false;
 };
 
 } // namespace access_method

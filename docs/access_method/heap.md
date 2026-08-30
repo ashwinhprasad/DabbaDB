@@ -29,7 +29,8 @@ a different conceptual identity but the same physical RID.
 
 Each heap data page uses a **slotted** structure: a header at the front, a slot
 directory growing forward, record data growing backward from the page end, and
-free space in the middle.
+free space in the middle. With variable-length columns (`VARCHAR`), different
+records can have different sizes, all tracked by the slot directory.
 
 ```
 ┌───────────────────────────────────────────────────────────────────┐
@@ -67,37 +68,53 @@ Each slot is 4 bytes:
 | Field | Type | Meaning |
 |---|---|---|
 | `offset` | `uint16_t` | Byte offset of this slot's record within the page. |
-| `length` | `uint16_t` | Byte length of the record; **0 means deleted (tombstone)**. |
+| `length` | `uint16_t` | Byte length of the record. Bit 15 = tombstone flag; bits 0-14 = actual length. |
 
-A tombstoned slot keeps its `offset` so that a future insert can reuse it
-exactly. This works because every record in a table has the same fixed size — a
-deleted slot's space is always the right size for the next record.
+**Tombstones**: When a record is deleted, bit 15 of the `length` field is set
+(the tombstone flag), while bits 0-14 preserve the original record length. This
+allows the slot to be reused by a future insert if the new record fits in the
+available space.
+
+`length & 0x8000`: tombstone flag  
+`length & 0x7FFF`: actual record length (for live records) or available space
+(for tombstones)
+
+For live records, the length field stores the actual serialized size (which may
+be less than `schema.rowSize()` for schemas with `VARCHAR` columns).
 
 ### Insertion
 
 `insertRecord(page, record, record_size)`:
 
-1. **Reuse a tombstoned slot first**: scan the slot directory for a slot with
-   `length == 0`; if found, `memcpy` the new record to the slot's preserved
-   `offset`, set `length = record_size`, and return that `slot_num`.
+1. **Reuse a tombstoned slot with sufficient space**: scan the slot directory for
+   a slot with the tombstone flag set and enough space (`actualLength() >=
+   record_size`). If found, `memcpy` the new record to the slot's preserved
+   `offset`, set `length = record_size` (clearing the tombstone flag), and return
+   that `slot_num`.
+   
+   This enables efficient slot reuse for variable-length records: a deleted 100-byte
+   record's slot can be reused by any record ≤ 100 bytes.
+
 2. **Otherwise, append a new slot**: if
    `freeSpaceBytes() >= SLOT_SIZE + record_size`, decrement `free_space_offset`
    by `record_size`, write the record there, append a new slot entry at
    `slot_count`, increment `slot_count`, and return the new `slot_num`.
+
 3. **Otherwise, return `std::nullopt`** — the page is full.
 
-Because reuse always comes first, no compaction is ever needed: a deleted slot's
-space sits idle until the next insert claims it, but it is never fragmented
-(every table has exactly one record size).
+**Note**: Small deleted slots may go unused if future records are too large to
+fit. This causes internal fragmentation but avoids the complexity of compaction.
+For schemas with many variable-length columns, this may waste space over time.
 
 ### Deletion
 
 `deleteRecord(page, slot_num)`:
 
 - Verifies `slot_num < slot_count` and the slot is not already deleted.
-- Sets the slot's `length = 0` (keeps `offset` unchanged).
+- Sets the tombstone flag (bit 15 of `length`) while preserving the original
+  length in bits 0-14 (to track available space for future reuse).
 - The record bytes are left in place (orphaned); they will be overwritten on the
-  next reuse.
+  next reuse of this slot.
 
 ### Read
 
@@ -186,8 +203,13 @@ insert, retrieve, and delete rows.
 ### create()
 
 1. Validates the schema fits on one header page (`column_count <= ~101`) and one
-   row fits in a data page (`record_size + 8 (header) + 4 (one slot) <=
+   row fits in a data page (`schema.rowSize() + 8 (header) + 4 (one slot) <=
    PAGE_SIZE`), returning `SchemaInvalid` or `RecordTooLarge` otherwise.
+   
+   For schemas with `VARCHAR` columns, `schema.rowSize()` is the maximum possible
+   row size (all VARCHARs at max length). This ensures even the largest possible
+   row fits in a page.
+
 2. Allocates a header page via `bpm.newPage()`.
 3. Allocates one initial data page, initializes it as an empty slotted page
    (`heap_page::initNewPage`).

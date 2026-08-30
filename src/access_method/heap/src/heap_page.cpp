@@ -70,17 +70,19 @@ SlotEntry slotAt(const Page& page, uint16_t slot_num) {
 std::optional<uint16_t> insertRecord(Page& page, const std::byte* record, uint16_t record_size) {
     const uint16_t count = slotCount(page);
 
-    // Reuse a tombstoned slot first: every record in a table is the same fixed
-    // size, so its preserved offset already has exactly enough room.
+    // First, try to reuse a tombstoned slot with sufficient space. For
+    // variable-length records, slots may have different capacities.
     for (uint16_t slot_num = 0; slot_num < count; ++slot_num) {
         SlotEntry entry = slotAt(page, slot_num);
-        if (entry.isDeleted()) {
+        if (entry.isDeleted() && entry.actualLength() >= record_size) {
+            // Reuse this slot: write at the preserved offset, clear tombstone flag.
             std::memcpy(page.raw() + entry.offset, record, record_size);
             writeSlot(page, slot_num, entry.offset, record_size);
             return slot_num;
         }
     }
 
+    // No suitable tombstoned slot found. Append a new slot if there's room.
     const std::size_t needed = SLOT_SIZE + record_size;
     if (needed > freeSpaceBytes(page)) {
         return std::nullopt;
@@ -105,7 +107,8 @@ bool deleteRecord(Page& page, uint16_t slot_num) {
     if (entry.isDeleted()) {
         return false;
     }
-    page.write<uint16_t>(slotLengthOffset(slot_num), 0);
+    // Set the tombstone flag (bit 15) while preserving the length (bits 0-14).
+    page.write<uint16_t>(slotLengthOffset(slot_num), entry.length | TOMBSTONE_FLAG);
     return true;
 }
 

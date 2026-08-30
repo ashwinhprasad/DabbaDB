@@ -7,13 +7,13 @@
 
 namespace access_method {
 
-// Fixed-size types only for now; variable-length values are future work.
 enum class ColumnType : uint8_t {
     INT32,
     INT64,
     DOUBLE,
     BOOLEAN,
-    CHAR, // fixed-width byte string, width given by Column::length
+    CHAR,    // fixed-width byte string, width given by Column::length
+    VARCHAR, // variable-length string, max length given by Column::length
 };
 
 // Column names are persisted in a fixed-width slot on the table header page
@@ -24,11 +24,19 @@ struct Column {
     std::string name;
     ColumnType  type;
 
-    // Byte width of a CHAR column's value. Must be 0 for every other type,
+    // Byte width for CHAR/VARCHAR columns. Must be 0 for every other type,
     // which carries its width implicitly (see sizeInBytes()).
+    // For VARCHAR, this is the maximum allowed length.
     uint32_t length = 0;
 
-    // Serialized byte width of one value of this column.
+    // True if this column stores variable-length data.
+    bool isVariableLength() const {
+        return type == ColumnType::VARCHAR;
+    }
+
+    // Maximum serialized byte width of one value of this column.
+    // For VARCHAR, this is length + 2 (2-byte length prefix).
+    // For CHAR and other fixed-size types, this is the exact size.
     uint32_t sizeInBytes() const {
         switch (type) {
             case ColumnType::INT32:   return 4;
@@ -36,6 +44,7 @@ struct Column {
             case ColumnType::DOUBLE:  return 8;
             case ColumnType::BOOLEAN: return 1;
             case ColumnType::CHAR:    return length;
+            case ColumnType::VARCHAR: return length + 2; // 2-byte length prefix + data
         }
         return 0; // unreachable for a valid ColumnType
     }

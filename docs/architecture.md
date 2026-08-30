@@ -1,0 +1,92 @@
+# Architecture
+
+DabbaDB is built as a stack of independent layers. Each layer only knows about
+the layer directly below it, and exposes an abstract interface where a future
+alternative implementation is expected (e.g. the page directory).
+
+```
+                      ┌──────────────────────────┐
+                      │   access_method_heap      │   TableHeap, TableIterator (slotted pages)
+                      │   access_method_schema    │   Schema, Row DTOs
+                      └────────────┬─────────────┘
+                                   │ fetchRead / fetchWrite / newPage
+                                   ▼
+                      ┌──────────────────────────┐
+                      │     storage_buffer_pool   │   BufferPoolManager
+                      │  (clock-replacement cache) │   ReadPageGuard / WritePageGuard
+                      └────────────┬─────────────┘
+                        resolve() │ │ allocate() / flush()
+                                   ▼
+                      ┌──────────────────────────┐
+                      │  storage_page_directory   │   PageDirectory (interface)
+                      │ (logical → physical map)  │   ArrayPageDirectory (impl)
+                      └────────────┬─────────────┘
+                          readPage │ │ writePage
+                                   ▼
+                      ┌──────────────────────────┐
+                      │      storage_disk         │   DiskManager
+                      │   (raw file I/O)          │
+                      └────────────┬─────────────┘
+                                   │ std::fstream
+                                   ▼
+                      ┌──────────────────────────┐
+                      │      storage_common       │   Page, Result<T>, Error
+                      │  (shared value types)     │   (header-only)
+                      └──────────────────────────┘
+```
+
+## Module layout
+
+Each box above is a separate CMake target, built as its own static library
+(`storage_common` and `access_method` are header-only/`INTERFACE` aggregates):
+
+```
+src/access_method/
+├── CMakeLists.txt          # aggregates schema + heap into `access_method`
+├── schema/                 # access_method_schema — Column, Schema, Row
+└── heap/                   # access_method_heap   — RID, heap_page, TableHeap, TableIterator
+
+src/storage/
+├── CMakeLists.txt          # aggregates the submodules into one `storage` target
+├── common/                 # storage_common  — Page, Result<T>, Error
+├── disk/                   # storage_disk    — DiskManager
+├── page_directory/         # storage_page_directory — PageDirectory, ArrayPageDirectory
+└── buffer_pool/            # storage_buffer_pool    — BufferPoolManager, page guards
+```
+
+Every submodule follows the same shape:
+
+```
+<submodule>/
+├── CMakeLists.txt:
+
+- `access_method_heap` → `access_method_schema` → `storage_common`
+- `access_method_heap` → `storage_buffer_pool` → `storage_page_directory` →
+  `storage_disk` → `storage_common`
+
+The storage engine has no knowledge of tables or schemas; access methods are the
+first layer that understands "a row of typed values."
+
+## Detailed documentation
+
+See [docs/](index.md) for the full documentation index.
+
+**Storage engine** ([storage/README.md](storage/README.md)):
+
+- [Page & Result](storage/common.md) — the fundamental value types
+- [DiskManager](storage/disk-manager.md) — raw page I/O against the filesystem
+- [PageDirectory](storage/page-directory.md) — logical → physical page mapping
+- [BufferPoolManager](storage/buffer-pool-manager.md) — the in-memory page cache
+- [Page guards](storage/page-guard.md) — RAII latch/pin ownership
+
+**Access methods** ([access_method/README.md](access_method/README.md)):
+
+- [Schema & Row](access_method/schema.md) — column types, schema validation, row
+  (de)serialization
+- [Heap access method](access_method/heap.md) — RID, slotted-page layout,
+  TableHeap, TableIterator
+- [Page & Result](storage/common.md) — the fundamental value types
+- [DiskManager](storage/disk-manager.md) — raw page I/O against the filesystem
+- [PageDirectory](storage/page-directory.md) — logical → physical page mapping
+- [BufferPoolManager](storage/buffer-pool-manager.md) — the in-memory page cache
+- [Page guards](storage/page-guard.md) — RAII latch/pin ownership

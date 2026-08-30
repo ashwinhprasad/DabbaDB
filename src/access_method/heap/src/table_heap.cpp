@@ -1,0 +1,267 @@
+// src/access_method/heap/src/table_heap.cpp
+#include "access_method/heap/table_heap.h"
+
+#include "access_method/heap/heap_page.h"
+
+#include <cstring>
+#include <utility>
+#include <vector>
+
+namespace access_method {
+
+using storage::Error;
+using storage::LogicalPageId;
+using storage::Page;
+using storage::Result;
+
+namespace {
+
+// ─── Header page byte layout ──────────────────────────────────────────────────
+//
+// offset 0:  magic (u64)              offset 8:  version (u32)
+// offset 12: record_size (u32)        offset 16: column_count (u16)
+// offset 18: reserved (u16)           offset 20: first_page_id (u32)
+// offset 24: last_page_id (u32)       offset 28: page_count (u32)
+// offset 32: column entries, COLUMN_ENTRY_SIZE bytes each:
+//   name (char[NAME_FIELD_SIZE], null-padded) | type (u8) | length (u32) | 3 reserved
+inline constexpr uint64_t HEADER_MAGIC   = 0xDABBADB00A55E11AULL;
+inline constexpr uint32_t HEADER_VERSION = 1;
+
+inline constexpr std::size_t MAGIC_OFFSET         = 0;
+inline constexpr std::size_t VERSION_OFFSET       = 8;
+inline constexpr std::size_t RECORD_SIZE_OFFSET   = 12;
+inline constexpr std::size_t COLUMN_COUNT_OFFSET  = 16;
+inline constexpr std::size_t RESERVED_OFFSET      = 18;
+inline constexpr std::size_t FIRST_PAGE_ID_OFFSET = 20;
+inline constexpr std::size_t LAST_PAGE_ID_OFFSET  = 24;
+inline constexpr std::size_t PAGE_COUNT_OFFSET    = 28;
+inline constexpr std::size_t COLUMNS_START_OFFSET = 32;
+
+inline constexpr std::size_t NAME_FIELD_SIZE  = 32; // fits MAX_COLUMN_NAME_LENGTH + 1
+inline constexpr std::size_t COLUMN_ENTRY_SIZE = 40;
+
+static_assert(NAME_FIELD_SIZE > MAX_COLUMN_NAME_LENGTH,
+              "the name field must have room for a trailing null byte");
+
+std::size_t maxColumnsPerPage() {
+    return (storage::PAGE_SIZE - COLUMNS_START_OFFSET) / COLUMN_ENTRY_SIZE;
+}
+
+void writeHeader(Page& page, const Schema& schema, LogicalPageId first_page_id,
+                  LogicalPageId last_page_id, uint32_t page_count) {
+    page.write<uint64_t>(MAGIC_OFFSET, HEADER_MAGIC);
+    page.write<uint32_t>(VERSION_OFFSET, HEADER_VERSION);
+    page.write<uint32_t>(RECORD_SIZE_OFFSET, schema.rowSize());
+    page.write<uint16_t>(COLUMN_COUNT_OFFSET, static_cast<uint16_t>(schema.columnCount()));
+    page.write<uint16_t>(RESERVED_OFFSET, 0);
+    page.write<LogicalPageId>(FIRST_PAGE_ID_OFFSET, first_page_id);
+    page.write<LogicalPageId>(LAST_PAGE_ID_OFFSET, last_page_id);
+    page.write<uint32_t>(PAGE_COUNT_OFFSET, page_count);
+
+    const auto& columns = schema.columns();
+    for (std::size_t i = 0; i < columns.size(); ++i) {
+        const Column&     column       = columns[i];
+        const std::size_t entry_offset = COLUMNS_START_OFFSET + i * COLUMN_ENTRY_SIZE;
+
+        char name_buf[NAME_FIELD_SIZE] = {};
+        std::memcpy(name_buf, column.name.data(), column.name.size());
+        std::memcpy(page.raw() + entry_offset, name_buf, NAME_FIELD_SIZE);
+        page.write<uint8_t>(entry_offset + NAME_FIELD_SIZE, static_cast<uint8_t>(column.type));
+        page.write<uint32_t>(entry_offset + NAME_FIELD_SIZE + 1, column.length);
+    }
+}
+
+Result<Schema> readSchema(const Page& page) {
+    const uint16_t      column_count = page.read<uint16_t>(COLUMN_COUNT_OFFSET);
+    std::vector<Column> columns;
+    columns.reserve(column_count);
+
+    for (uint16_t i = 0; i < column_count; ++i) {
+        const std::size_t entry_offset = COLUMNS_START_OFFSET + i * COLUMN_ENTRY_SIZE;
+
+        char name_buf[NAME_FIELD_SIZE + 1] = {}; // +1 guarantees a null terminator
+        std::memcpy(name_buf, page.raw() + entry_offset, NAME_FIELD_SIZE);
+
+        Column column;
+        column.name   = std::string(name_buf);
+        column.type   = static_cast<ColumnType>(page.read<uint8_t>(entry_offset + NAME_FIELD_SIZE));
+        column.length = page.read<uint32_t>(entry_offset + NAME_FIELD_SIZE + 1);
+        columns.push_back(std::move(column));
+    }
+
+    return Schema::create(std::move(columns));
+}
+
+} // namespace
+
+TableHeap::TableHeap(storage::BufferPoolManager* bpm, LogicalPageId header_page_id,
+                      Schema schema, LogicalPageId first_page_id, LogicalPageId last_page_id)
+    : bpm_(bpm), header_page_id_(header_page_id), schema_(std::move(schema)),
+      first_page_id_(first_page_id), last_page_id_(last_page_id) {}
+
+Result<TableHeap> TableHeap::create(storage::BufferPoolManager& bpm, Schema schema) {
+    if (schema.columnCount() > maxColumnsPerPage()) {
+        return Result<TableHeap>::err(
+            Error::schemaInvalid("Schema has too many columns to fit on one header page"));
+    }
+    const uint32_t record_size = schema.rowSize();
+    if (record_size + heap_page::HEADER_SIZE + heap_page::SLOT_SIZE > storage::PAGE_SIZE) {
+        return Result<TableHeap>::err(Error::recordTooLarge(
+            "Row size " + std::to_string(record_size) + " does not fit in one page"));
+    }
+
+    auto header_result = bpm.newPage();
+    if (header_result.isErr()) {
+        return Result<TableHeap>::err(header_result.error());
+    }
+    auto                  header_guard   = header_result.take();
+    const LogicalPageId   header_page_id = header_guard.pageId();
+
+    auto data_result = bpm.newPage();
+    if (data_result.isErr()) {
+        return Result<TableHeap>::err(data_result.error());
+    }
+    auto                data_guard    = data_result.take();
+    const LogicalPageId data_page_id  = data_guard.pageId();
+    heap_page::initNewPage(data_guard.mutablePage());
+    data_guard.drop();
+
+    writeHeader(header_guard.mutablePage(), schema, data_page_id, data_page_id, /*page_count=*/1);
+    header_guard.drop();
+
+    return Result<TableHeap>::ok(
+        TableHeap(&bpm, header_page_id, std::move(schema), data_page_id, data_page_id));
+}
+
+Result<TableHeap> TableHeap::open(storage::BufferPoolManager& bpm, LogicalPageId table_id) {
+    auto header_result = bpm.fetchRead(table_id);
+    if (header_result.isErr()) {
+        return Result<TableHeap>::err(header_result.error());
+    }
+    auto        header_guard = header_result.take();
+    const Page& page         = header_guard.page();
+
+    if (page.read<uint64_t>(MAGIC_OFFSET) != HEADER_MAGIC
+        || page.read<uint32_t>(VERSION_OFFSET) != HEADER_VERSION) {
+        return Result<TableHeap>::err(
+            Error::tableCorrupted("Table header page has an invalid magic/version"));
+    }
+
+    auto schema_result = readSchema(page);
+    if (schema_result.isErr()) {
+        return Result<TableHeap>::err(schema_result.error());
+    }
+    Schema schema = schema_result.take();
+
+    if (page.read<uint32_t>(RECORD_SIZE_OFFSET) != schema.rowSize()) {
+        return Result<TableHeap>::err(
+            Error::tableCorrupted("Table header's stored record size doesn't match its schema"));
+    }
+
+    const LogicalPageId first_page_id = page.read<LogicalPageId>(FIRST_PAGE_ID_OFFSET);
+    const LogicalPageId last_page_id  = page.read<LogicalPageId>(LAST_PAGE_ID_OFFSET);
+
+    return Result<TableHeap>::ok(
+        TableHeap(&bpm, table_id, std::move(schema), first_page_id, last_page_id));
+}
+
+Result<RID> TableHeap::insertRow(const Row& row) {
+    std::vector<std::byte> buffer(schema_.rowSize());
+    auto                   serialize_result = row.serialize(schema_, buffer.data());
+    if (serialize_result.isErr()) {
+        return Result<RID>::err(serialize_result.error());
+    }
+    const uint16_t record_size = static_cast<uint16_t>(schema_.rowSize());
+
+    for (;;) {
+        auto guard_result = bpm_->fetchWrite(last_page_id_);
+        if (guard_result.isErr()) {
+            return Result<RID>::err(guard_result.error());
+        }
+        auto guard = guard_result.take();
+
+        auto slot = heap_page::insertRecord(guard.mutablePage(), buffer.data(), record_size);
+        if (slot.has_value()) {
+            return Result<RID>::ok(RID{last_page_id_, *slot});
+        }
+
+        // Page is full. Release before appending, since appendNewDataPage()
+        // needs its own write latch on this same page to link the next one.
+        guard.drop();
+        auto append_result = appendNewDataPage();
+        if (append_result.isErr()) {
+            return Result<RID>::err(append_result.error());
+        }
+        // Retry against the freshly appended (empty) last page.
+    }
+}
+
+Result<Row> TableHeap::getRow(RID rid) {
+    auto guard_result = bpm_->fetchRead(rid.page_id);
+    if (guard_result.isErr()) {
+        return Result<Row>::err(guard_result.error());
+    }
+    auto guard = guard_result.take();
+
+    std::vector<std::byte> buffer(schema_.rowSize());
+    if (!heap_page::readRecord(guard.page(), rid.slot_num, buffer.data(),
+                                static_cast<uint16_t>(schema_.rowSize()))) {
+        return Result<Row>::err(Error::recordNotFound("RID does not refer to a live row"));
+    }
+    return Row::deserialize(schema_, buffer.data());
+}
+
+Result<void> TableHeap::deleteRow(RID rid) {
+    auto guard_result = bpm_->fetchWrite(rid.page_id);
+    if (guard_result.isErr()) {
+        return Result<void>::err(guard_result.error());
+    }
+    auto guard = guard_result.take();
+
+    // Check before dirtying: mutablePage() would mark the frame dirty even on
+    // a failed delete otherwise.
+    if (rid.slot_num >= heap_page::slotCount(guard.page())
+        || heap_page::slotAt(guard.page(), rid.slot_num).isDeleted()) {
+        return Result<void>::err(Error::recordNotFound("RID does not refer to a live row"));
+    }
+    heap_page::deleteRecord(guard.mutablePage(), rid.slot_num);
+    return Result<void>::ok();
+}
+
+TableIterator TableHeap::begin() const {
+    return TableIterator(bpm_, &schema_, first_page_id_);
+}
+
+Result<void> TableHeap::appendNewDataPage() {
+    auto new_page_result = bpm_->newPage();
+    if (new_page_result.isErr()) {
+        return Result<void>::err(new_page_result.error());
+    }
+    auto                 new_guard   = new_page_result.take();
+    const LogicalPageId new_page_id = new_guard.pageId();
+    heap_page::initNewPage(new_guard.mutablePage());
+    new_guard.drop();
+
+    auto old_guard_result = bpm_->fetchWrite(last_page_id_);
+    if (old_guard_result.isErr()) {
+        return Result<void>::err(old_guard_result.error());
+    }
+    auto old_guard = old_guard_result.take();
+    heap_page::setNextPageId(old_guard.mutablePage(), new_page_id);
+    old_guard.drop();
+
+    auto header_result = bpm_->fetchWrite(header_page_id_);
+    if (header_result.isErr()) {
+        return Result<void>::err(header_result.error());
+    }
+    auto   header_guard = header_result.take();
+    Page&  header_page  = header_guard.mutablePage();
+    header_page.write<LogicalPageId>(LAST_PAGE_ID_OFFSET, new_page_id);
+    header_page.write<uint32_t>(PAGE_COUNT_OFFSET, header_page.read<uint32_t>(PAGE_COUNT_OFFSET) + 1);
+    header_guard.drop();
+
+    last_page_id_ = new_page_id;
+    return Result<void>::ok();
+}
+
+} // namespace access_method

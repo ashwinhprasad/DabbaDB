@@ -1,0 +1,133 @@
+// tests/access_method/schema_test.cpp
+#include <gtest/gtest.h>
+#include "access_method/schema/row.h"
+#include "access_method/schema/schema.h"
+
+#include <cstddef>
+#include <string>
+#include <vector>
+
+using namespace access_method;
+using storage::Error;
+
+namespace {
+
+Schema makeSampleSchema() {
+    auto result = Schema::create({
+        Column{"id", ColumnType::INT32, 0},
+        Column{"name", ColumnType::CHAR, 16},
+        Column{"score", ColumnType::DOUBLE, 0},
+        Column{"active", ColumnType::BOOLEAN, 0},
+    });
+    EXPECT_TRUE(result.isOk()) << result.error().message;
+    return result.take();
+}
+
+} // namespace
+
+// ─── Schema validation ────────────────────────────────────────────────────────
+
+TEST(SchemaTest, ValidSchemaComputesOffsetsAndRowSize) {
+    Schema schema = makeSampleSchema();
+
+    ASSERT_EQ(schema.columnCount(), 4u);
+    EXPECT_EQ(schema.offsetOf(0), 0u);  // id: 4 bytes
+    EXPECT_EQ(schema.offsetOf(1), 4u);  // name: 16 bytes
+    EXPECT_EQ(schema.offsetOf(2), 20u); // score: 8 bytes
+    EXPECT_EQ(schema.offsetOf(3), 28u); // active: 1 byte
+    EXPECT_EQ(schema.rowSize(), 29u);
+}
+
+TEST(SchemaTest, RejectsEmptyColumnList) {
+    auto result = Schema::create({});
+    ASSERT_TRUE(result.isErr());
+    EXPECT_EQ(result.error().code, Error::Code::SchemaInvalid);
+}
+
+TEST(SchemaTest, RejectsDuplicateColumnNames) {
+    auto result = Schema::create({
+        Column{"id", ColumnType::INT32, 0},
+        Column{"id", ColumnType::INT64, 0},
+    });
+    ASSERT_TRUE(result.isErr());
+    EXPECT_EQ(result.error().code, Error::Code::SchemaInvalid);
+}
+
+TEST(SchemaTest, RejectsOversizedColumnName) {
+    const std::string too_long(MAX_COLUMN_NAME_LENGTH + 1, 'x');
+    auto result = Schema::create({Column{too_long, ColumnType::INT32, 0}});
+    ASSERT_TRUE(result.isErr());
+    EXPECT_EQ(result.error().code, Error::Code::SchemaInvalid);
+}
+
+TEST(SchemaTest, RejectsCharColumnWithZeroLength) {
+    auto result = Schema::create({Column{"name", ColumnType::CHAR, 0}});
+    ASSERT_TRUE(result.isErr());
+    EXPECT_EQ(result.error().code, Error::Code::SchemaInvalid);
+}
+
+TEST(SchemaTest, RejectsNonCharColumnWithNonzeroLength) {
+    auto result = Schema::create({Column{"id", ColumnType::INT32, 4}});
+    ASSERT_TRUE(result.isErr());
+    EXPECT_EQ(result.error().code, Error::Code::SchemaInvalid);
+}
+
+// ─── Row (de)serialization ────────────────────────────────────────────────────
+
+TEST(RowTest, SerializeThenDeserializeRoundTrips) {
+    Schema schema = makeSampleSchema();
+    Row    row(std::vector<Value>{int32_t{42}, std::string{"alice"}, 3.5, true});
+
+    std::vector<std::byte> buffer(schema.rowSize());
+    auto                    serialize_result = row.serialize(schema, buffer.data());
+    ASSERT_TRUE(serialize_result.isOk()) << serialize_result.error().message;
+
+    auto deserialize_result = Row::deserialize(schema, buffer.data());
+    ASSERT_TRUE(deserialize_result.isOk()) << deserialize_result.error().message;
+    Row round_tripped = deserialize_result.take();
+
+    EXPECT_EQ(round_tripped, row);
+}
+
+TEST(RowTest, CharValueShorterThanColumnIsZeroPaddedAndTrimmedBack) {
+    Schema schema = makeSampleSchema();
+    Row    row(std::vector<Value>{int32_t{1}, std::string{"bo"}, 0.0, false});
+
+    std::vector<std::byte> buffer(schema.rowSize());
+    ASSERT_TRUE(row.serialize(schema, buffer.data()).isOk());
+
+    auto deserialized = Row::deserialize(schema, buffer.data());
+    ASSERT_TRUE(deserialized.isOk());
+    EXPECT_EQ(std::get<std::string>(deserialized.value().get(1)), "bo");
+}
+
+TEST(RowTest, CharValueLongerThanColumnIsRejected) {
+    Schema schema = makeSampleSchema();
+    Row    row(std::vector<Value>{int32_t{1}, std::string(17, 'x'), 0.0, false});
+
+    std::vector<std::byte> buffer(schema.rowSize());
+    auto                    result = row.serialize(schema, buffer.data());
+    ASSERT_TRUE(result.isErr());
+    EXPECT_EQ(result.error().code, Error::Code::RecordTooLarge);
+}
+
+TEST(RowTest, WrongColumnCountIsRejected) {
+    Schema schema = makeSampleSchema();
+    Row    row(std::vector<Value>{int32_t{1}});
+
+    std::vector<std::byte> buffer(schema.rowSize());
+    auto                    result = row.serialize(schema, buffer.data());
+    ASSERT_TRUE(result.isErr());
+    EXPECT_EQ(result.error().code, Error::Code::InvalidRow);
+}
+
+TEST(RowTest, WrongValueTypeIsRejected) {
+    Schema schema = makeSampleSchema();
+    // "id" is INT32 but given a double.
+    Row row(std::vector<Value>{1.0, std::string{"alice"}, 3.5, true});
+
+    std::vector<std::byte> buffer(schema.rowSize());
+    auto                    result = row.serialize(schema, buffer.data());
+    ASSERT_TRUE(result.isErr());
+    EXPECT_EQ(result.error().code, Error::Code::InvalidRow);
+}

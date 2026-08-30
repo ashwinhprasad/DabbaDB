@@ -1,0 +1,244 @@
+// tests/access_method/table_heap_test.cpp
+#include <gtest/gtest.h>
+#include "access_method/heap/table_heap.h"
+#include "access_method/schema/row.h"
+#include "access_method/schema/schema.h"
+#include "storage/buffer_pool/buffer_pool_manager.h"
+#include "storage/disk/disk_manager.h"
+#include "storage/page_directory/array_page_directory.h"
+
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+using namespace storage;
+using namespace access_method;
+namespace fs = std::filesystem;
+
+namespace {
+constexpr BufferPoolManager::Duration NO_FLUSHER{0};
+} // namespace
+
+// ─── Fixture ─────────────────────────────────────────────────────────────────
+
+class TableHeapTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        test_dir_ = fs::temp_directory_path() / "dabbadb_access_method_tests";
+        fs::remove_all(test_dir_);
+        fs::create_directories(test_dir_);
+
+        auto directory_result = ArrayPageDirectory::open(dm_, test_dir_);
+        ASSERT_TRUE(directory_result.isOk()) << directory_result.error().message;
+        directory_ = directory_result.take();
+
+        bpm_ = std::make_unique<BufferPoolManager>(16, dm_, *directory_, NO_FLUSHER);
+    }
+
+    void TearDown() override {
+        bpm_.reset();
+        directory_.reset();
+        fs::remove_all(test_dir_);
+    }
+
+    // id: INT32, name: CHAR(16), score: DOUBLE, active: BOOLEAN
+    static Schema sampleSchema() {
+        auto result = Schema::create({
+            Column{"id", ColumnType::INT32, 0},
+            Column{"name", ColumnType::CHAR, 16},
+            Column{"score", ColumnType::DOUBLE, 0},
+            Column{"active", ColumnType::BOOLEAN, 0},
+        });
+        EXPECT_TRUE(result.isOk()) << result.error().message;
+        return result.take();
+    }
+
+    TableHeap createSampleTable() {
+        auto result = TableHeap::create(*bpm_, sampleSchema());
+        EXPECT_TRUE(result.isOk()) << result.error().message;
+        return result.take();
+    }
+
+    fs::path                            test_dir_;
+    DiskManager                         dm_;
+    std::unique_ptr<ArrayPageDirectory> directory_;
+    std::unique_ptr<BufferPoolManager>  bpm_;
+};
+
+// ─── Insert / get / delete ────────────────────────────────────────────────────
+
+TEST_F(TableHeapTest, InsertThenGetRoundtrips) {
+    TableHeap heap = createSampleTable();
+
+    Row row(std::vector<Value>{int32_t{1}, std::string{"alice"}, 3.5, true});
+    auto insert_result = heap.insertRow(row);
+    ASSERT_TRUE(insert_result.isOk()) << insert_result.error().message;
+    RID rid = insert_result.take();
+
+    auto get_result = heap.getRow(rid);
+    ASSERT_TRUE(get_result.isOk()) << get_result.error().message;
+    EXPECT_EQ(get_result.value(), row);
+}
+
+TEST_F(TableHeapTest, GetUnknownRidFails) {
+    TableHeap heap = createSampleTable();
+
+    auto result = heap.getRow(RID{heap.tableId(), 999});
+    ASSERT_TRUE(result.isErr());
+    EXPECT_EQ(result.error().code, Error::Code::RecordNotFound);
+}
+
+TEST_F(TableHeapTest, DeleteRowThenGetFails) {
+    TableHeap heap = createSampleTable();
+
+    Row  row(std::vector<Value>{int32_t{1}, std::string{"bob"}, 1.0, false});
+    RID  rid = heap.insertRow(row).take();
+
+    auto delete_result = heap.deleteRow(rid);
+    ASSERT_TRUE(delete_result.isOk()) << delete_result.error().message;
+
+    auto get_result = heap.getRow(rid);
+    ASSERT_TRUE(get_result.isErr());
+    EXPECT_EQ(get_result.error().code, Error::Code::RecordNotFound);
+
+    // Deleting an already-deleted row fails too.
+    auto second_delete = heap.deleteRow(rid);
+    ASSERT_TRUE(second_delete.isErr());
+    EXPECT_EQ(second_delete.error().code, Error::Code::RecordNotFound);
+}
+
+TEST_F(TableHeapTest, DeletedSlotIsReusedByNextInsert) {
+    TableHeap heap = createSampleTable();
+
+    RID first = heap.insertRow(Row(std::vector<Value>{int32_t{1}, std::string{"a"}, 1.0, true})).take();
+    ASSERT_TRUE(heap.deleteRow(first).isOk());
+
+    RID second = heap.insertRow(Row(std::vector<Value>{int32_t{2}, std::string{"b"}, 2.0, false})).take();
+    EXPECT_EQ(second.page_id, first.page_id);
+    EXPECT_EQ(second.slot_num, first.slot_num);
+}
+
+TEST_F(TableHeapTest, InsertRowSchemaMismatchIsRejected) {
+    TableHeap heap = createSampleTable();
+
+    auto result = heap.insertRow(Row(std::vector<Value>{int32_t{1}})); // wrong column count
+    ASSERT_TRUE(result.isErr());
+    EXPECT_EQ(result.error().code, Error::Code::InvalidRow);
+}
+
+TEST_F(TableHeapTest, OversizedRowRejectedAtCreate) {
+    auto schema_result = Schema::create({Column{"blob", ColumnType::CHAR, 5000}});
+    ASSERT_TRUE(schema_result.isOk()) << schema_result.error().message;
+
+    auto create_result = TableHeap::create(*bpm_, schema_result.take());
+    ASSERT_TRUE(create_result.isErr());
+    EXPECT_EQ(create_result.error().code, Error::Code::RecordTooLarge);
+}
+
+// ─── Create / reopen (no catalog yet: the caller keeps the table id) ─────────
+
+TEST_F(TableHeapTest, CreateThenReopenPreservesSchemaAndRows) {
+    TableHeap heap = createSampleTable();
+    const LogicalPageId table_id = heap.tableId();
+
+    Row row(std::vector<Value>{int32_t{7}, std::string{"carol"}, 9.5, true});
+    RID rid = heap.insertRow(row).take();
+
+    auto reopen_result = TableHeap::open(*bpm_, table_id);
+    ASSERT_TRUE(reopen_result.isOk()) << reopen_result.error().message;
+    TableHeap reopened = reopen_result.take();
+
+    EXPECT_EQ(reopened.schema().columnCount(), heap.schema().columnCount());
+    EXPECT_EQ(reopened.schema().rowSize(), heap.schema().rowSize());
+
+    auto get_result = reopened.getRow(rid);
+    ASSERT_TRUE(get_result.isOk()) << get_result.error().message;
+    EXPECT_EQ(get_result.value(), row);
+}
+
+TEST_F(TableHeapTest, OpenWithWrongPageFailsWithTableCorrupted) {
+    // header page id points at the data page instead of the header page.
+    TableHeap heap = createSampleTable();
+    RID       rid  = heap.insertRow(Row(std::vector<Value>{int32_t{1}, std::string{"x"}, 0.0, true})).take();
+
+    auto result = TableHeap::open(*bpm_, rid.page_id);
+    ASSERT_TRUE(result.isErr());
+    EXPECT_EQ(result.error().code, Error::Code::TableCorrupted);
+}
+
+// ─── Scanning / filtering ─────────────────────────────────────────────────────
+
+TEST_F(TableHeapTest, ScanSkipsDeletedRows) {
+    TableHeap heap = createSampleTable();
+
+    RID r0 = heap.insertRow(Row(std::vector<Value>{int32_t{0}, std::string{"a"}, 0.0, true})).take();
+    RID r1 = heap.insertRow(Row(std::vector<Value>{int32_t{1}, std::string{"b"}, 0.0, true})).take();
+    RID r2 = heap.insertRow(Row(std::vector<Value>{int32_t{2}, std::string{"c"}, 0.0, true})).take();
+    (void)r0;
+    (void)r2;
+    ASSERT_TRUE(heap.deleteRow(r1).isOk());
+
+    std::vector<int32_t> ids_seen;
+    for (auto it = heap.begin(); it.isValid(); it.next()) {
+        auto row_result = it.row();
+        ASSERT_TRUE(row_result.isOk()) << row_result.error().message;
+        ids_seen.push_back(std::get<int32_t>(row_result.value().get(0)));
+    }
+    EXPECT_EQ(ids_seen, (std::vector<int32_t>{0, 2}));
+}
+
+TEST_F(TableHeapTest, ScanAllRowsAcrossMultiplePages) {
+    // A wide CHAR column keeps records-per-page small so a modest row count
+    // still forces the heap to span several data pages.
+    auto schema_result = Schema::create({
+        Column{"id", ColumnType::INT32, 0},
+        Column{"payload", ColumnType::CHAR, 1000},
+    });
+    ASSERT_TRUE(schema_result.isOk()) << schema_result.error().message;
+
+    auto create_result = TableHeap::create(*bpm_, schema_result.take());
+    ASSERT_TRUE(create_result.isOk()) << create_result.error().message;
+    TableHeap heap = create_result.take();
+
+    constexpr int kRowCount = 20;
+    for (int i = 0; i < kRowCount; ++i) {
+        auto insert_result =
+            heap.insertRow(Row(std::vector<Value>{int32_t{i}, std::string(10, 'x')}));
+        ASSERT_TRUE(insert_result.isOk()) << insert_result.error().message;
+    }
+
+    std::vector<int32_t> ids_seen;
+    for (auto it = heap.begin(); it.isValid(); it.next()) {
+        auto row_result = it.row();
+        ASSERT_TRUE(row_result.isOk()) << row_result.error().message;
+        ids_seen.push_back(std::get<int32_t>(row_result.value().get(0)));
+    }
+
+    ASSERT_EQ(ids_seen.size(), static_cast<std::size_t>(kRowCount));
+    for (int i = 0; i < kRowCount; ++i) {
+        EXPECT_EQ(ids_seen[static_cast<std::size_t>(i)], i);
+    }
+}
+
+TEST_F(TableHeapTest, FilterRowsByPredicateWhileScanning) {
+    TableHeap heap = createSampleTable();
+
+    for (int i = 0; i < 10; ++i) {
+        Row row(std::vector<Value>{int32_t{i}, std::string{"row"}, static_cast<double>(i), i % 2 == 0});
+        ASSERT_TRUE(heap.insertRow(row).isOk());
+    }
+
+    // Caller applies the filter while iterating; TableIterator itself has no
+    // predicate concept.
+    std::vector<int32_t> matching;
+    for (auto it = heap.begin(); it.isValid(); it.next()) {
+        auto row_result = it.row();
+        ASSERT_TRUE(row_result.isOk()) << row_result.error().message;
+        const Row& row = row_result.value();
+        if (std::get<double>(row.get(2)) > 5.0) {
+            matching.push_back(std::get<int32_t>(row.get(0)));
+        }
+    }
+    EXPECT_EQ(matching, (std::vector<int32_t>{6, 7, 8, 9}));
+}

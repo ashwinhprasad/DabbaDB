@@ -1,0 +1,17 @@
+# docker-compose.yml
+services:
+  dev:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    volumes:
+      - .:/workspace          # your source code, bind-mounted
+      - build-cache:/workspace/build   # build artifacts persist across restarts
+    working_dir: /workspace
+    network_mode: host
+    stdin_open: true
+    tty: true
+    command: /bin/bash
+
+volumes:
+  build-cache:

@@ -26,12 +26,22 @@ public:
     // durably into the header. Fails with SchemaInvalid if the schema has more
     // columns than fit on one page, or RecordTooLarge if one row wouldn't fit
     // in an otherwise-empty data page.
-    static storage::Result<TableHeap> create(storage::BufferPoolManager& bpm, Schema schema);
+    //
+    // file_name: name for the table's backing file (e.g., "table_users").
+    // Should be a simple name without path or extension. The directory will
+    // construct the full path. This ensures each table gets its own file.
+    static storage::Result<TableHeap> create(storage::BufferPoolManager& bpm,
+                                              Schema                       schema,
+                                              const std::string&           file_name);
 
     // Reopens a table given the LogicalPageId of its header page. Fails with
     // TableCorrupted if the page's magic/version/record-size don't check out.
+    //
+    // file_name: the same name used when creating the table. Callers (tests, and
+    // eventually a catalog) must remember both table_id and file_name.
     static storage::Result<TableHeap> open(storage::BufferPoolManager& bpm,
-                                            storage::LogicalPageId       table_id);
+                                            storage::LogicalPageId       table_id,
+                                            const std::string&           file_name);
 
     bool                    isValid() const { return bpm_ != nullptr; }
     storage::LogicalPageId tableId() const { return header_page_id_; }
@@ -54,7 +64,7 @@ public:
 private:
     TableHeap(storage::BufferPoolManager* bpm, storage::LogicalPageId header_page_id,
               Schema schema, storage::LogicalPageId first_page_id,
-              storage::LogicalPageId last_page_id);
+              storage::LogicalPageId last_page_id, std::string file_name);
 
     // Allocates a fresh data page, links it after the current last page, and
     // updates the header page and last_page_id_ to point at it.
@@ -65,6 +75,7 @@ private:
     Schema                      schema_;
     storage::LogicalPageId      first_page_id_   = storage::INVALID_LOGICAL_PAGE_ID;
     storage::LogicalPageId      last_page_id_    = storage::INVALID_LOGICAL_PAGE_ID; // cached append target
+    std::string                 file_name_;       // backing file name (without path/extension)
 };
 
 } // namespace access_method

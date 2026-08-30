@@ -55,7 +55,7 @@ protected:
     }
 
     TableHeap createSampleTable() {
-        auto result = TableHeap::create(*bpm_, sampleSchema());
+        auto result = TableHeap::create(*bpm_, sampleSchema(), "test_table");
         EXPECT_TRUE(result.isOk()) << result.error().message;
         return result.take();
     }
@@ -131,7 +131,7 @@ TEST_F(TableHeapTest, OversizedRowRejectedAtCreate) {
     auto schema_result = Schema::create({Column{"blob", ColumnType::CHAR, 5000}});
     ASSERT_TRUE(schema_result.isOk()) << schema_result.error().message;
 
-    auto create_result = TableHeap::create(*bpm_, schema_result.take());
+    auto create_result = TableHeap::create(*bpm_, schema_result.take(), "oversized_test");
     ASSERT_TRUE(create_result.isErr());
     EXPECT_EQ(create_result.error().code, Error::Code::RecordTooLarge);
 }
@@ -145,7 +145,7 @@ TEST_F(TableHeapTest, CreateThenReopenPreservesSchemaAndRows) {
     Row row(std::vector<Value>{int32_t{7}, std::string{"carol"}, 9.5, true});
     RID rid = heap.insertRow(row).take();
 
-    auto reopen_result = TableHeap::open(*bpm_, table_id);
+    auto reopen_result = TableHeap::open(*bpm_, table_id, "test_table");
     ASSERT_TRUE(reopen_result.isOk()) << reopen_result.error().message;
     TableHeap reopened = reopen_result.take();
 
@@ -162,7 +162,7 @@ TEST_F(TableHeapTest, OpenWithWrongPageFailsWithTableCorrupted) {
     TableHeap heap = createSampleTable();
     RID       rid  = heap.insertRow(Row(std::vector<Value>{int32_t{1}, std::string{"x"}, 0.0, true})).take();
 
-    auto result = TableHeap::open(*bpm_, rid.page_id);
+    auto result = TableHeap::open(*bpm_, rid.page_id, "test_table");
     ASSERT_TRUE(result.isErr());
     EXPECT_EQ(result.error().code, Error::Code::TableCorrupted);
 }
@@ -197,7 +197,7 @@ TEST_F(TableHeapTest, ScanAllRowsAcrossMultiplePages) {
     });
     ASSERT_TRUE(schema_result.isOk()) << schema_result.error().message;
 
-    auto create_result = TableHeap::create(*bpm_, schema_result.take());
+    auto create_result = TableHeap::create(*bpm_, schema_result.take(), "scan_test");
     ASSERT_TRUE(create_result.isOk()) << create_result.error().message;
     TableHeap heap = create_result.take();
 
@@ -253,7 +253,7 @@ TEST_F(TableHeapTest, InsertAndGetRowsWithVarChar) {
     });
     ASSERT_TRUE(schema_result.isOk()) << schema_result.error().message;
 
-    auto create_result = TableHeap::create(*bpm_, schema_result.take());
+    auto create_result = TableHeap::create(*bpm_, schema_result.take(), "varchar_test");
     ASSERT_TRUE(create_result.isOk()) << create_result.error().message;
     TableHeap heap = create_result.take();
 
@@ -287,7 +287,7 @@ TEST_F(TableHeapTest, VarCharSlotReuseAfterDeletion) {
     });
     ASSERT_TRUE(schema_result.isOk());
 
-    auto heap_result = TableHeap::create(*bpm_, schema_result.take());
+    auto heap_result = TableHeap::create(*bpm_, schema_result.take(), "varchar_reuse_test");
     ASSERT_TRUE(heap_result.isOk());
     TableHeap heap = heap_result.take();
 
@@ -328,7 +328,7 @@ TEST_F(TableHeapTest, VarCharRowTooLargeForSlotNotReused) {
     });
     ASSERT_TRUE(schema_result.isOk());
 
-    auto heap_result = TableHeap::create(*bpm_, schema_result.take());
+    auto heap_result = TableHeap::create(*bpm_, schema_result.take(), "varchar_no_reuse_test");
     ASSERT_TRUE(heap_result.isOk());
     TableHeap heap = heap_result.take();
 
@@ -357,7 +357,7 @@ TEST_F(TableHeapTest, ScanTableWithVarCharRows) {
     });
     ASSERT_TRUE(schema_result.isOk());
 
-    auto heap_result = TableHeap::create(*bpm_, schema_result.take());
+    auto heap_result = TableHeap::create(*bpm_, schema_result.take(), "varchar_scan_test");
     ASSERT_TRUE(heap_result.isOk());
     TableHeap heap = heap_result.take();
 
@@ -389,7 +389,7 @@ TEST_F(TableHeapTest, ReopenTableWithVarCharPreservesData) {
     });
     ASSERT_TRUE(schema_result.isOk());
 
-    auto heap_result = TableHeap::create(*bpm_, schema_result.take());
+    auto heap_result = TableHeap::create(*bpm_, schema_result.take(), "varchar_reopen_test");
     ASSERT_TRUE(heap_result.isOk());
     TableHeap heap = heap_result.take();
     const LogicalPageId table_id = heap.tableId();
@@ -407,7 +407,7 @@ TEST_F(TableHeapTest, ReopenTableWithVarCharPreservesData) {
     }
 
     // Reopen the table
-    auto reopen_result = TableHeap::open(*bpm_, table_id);
+    auto reopen_result = TableHeap::open(*bpm_, table_id, "varchar_reopen_test");
     ASSERT_TRUE(reopen_result.isOk()) << reopen_result.error().message;
     TableHeap reopened = reopen_result.take();
 
@@ -417,4 +417,42 @@ TEST_F(TableHeapTest, ReopenTableWithVarCharPreservesData) {
         ASSERT_TRUE(get_result.isOk()) << get_result.error().message;
         EXPECT_EQ(get_result.value(), rows[i]);
     }
+}
+
+// ─── Physical file isolation ──────────────────────────────────────────────────
+
+TEST_F(TableHeapTest, MultipleTablesGetSeparatePhysicalFiles) {
+    // Verifies that each table gets its own physical file when created with
+    // different file names.
+    
+    // Create first table
+    auto schema1 = Schema::create({Column{"id", ColumnType::INT32, 0}});
+    ASSERT_TRUE(schema1.isOk());
+    auto table1_result = TableHeap::create(*bpm_, schema1.take(), "table_1");
+    ASSERT_TRUE(table1_result.isOk());
+    TableHeap table1 = table1_result.take();
+    
+    // Create second table
+    auto schema2 = Schema::create({Column{"value", ColumnType::INT32, 0}});
+    ASSERT_TRUE(schema2.isOk());
+    auto table2_result = TableHeap::create(*bpm_, schema2.take(), "table_2");
+    ASSERT_TRUE(table2_result.isOk());
+    TableHeap table2 = table2_result.take();
+    
+    // Get physical locations by resolving the header page ids
+    auto loc1_result = directory_->resolve(table1.tableId());
+    ASSERT_TRUE(loc1_result.isOk());
+    auto loc2_result = directory_->resolve(table2.tableId());
+    ASSERT_TRUE(loc2_result.isOk());
+    
+    // Verify: Different tables are in different physical files
+    EXPECT_NE(loc1_result.value().file_path, loc2_result.value().file_path)
+        << "Table 1 in " << loc1_result.value().file_path
+        << ", Table 2 in " << loc2_result.value().file_path;
+    
+    // Also verify the file names match what we requested
+    EXPECT_TRUE(loc1_result.value().file_path.string().find("table_1.dbb") != std::string::npos)
+        << "Table 1 should be in table_1.dbb but is in " << loc1_result.value().file_path;
+    EXPECT_TRUE(loc2_result.value().file_path.string().find("table_2.dbb") != std::string::npos)
+        << "Table 2 should be in table_2.dbb but is in " << loc2_result.value().file_path;
 }

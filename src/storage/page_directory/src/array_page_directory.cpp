@@ -135,6 +135,65 @@ Result<AllocatedPage> ArrayPageDirectory::allocate() {
     return Result<AllocatedPage>::ok(std::move(allocated));
 }
 
+Result<AllocatedPage> ArrayPageDirectory::allocateInFile(const std::string& file_name) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (next_logical_page_id_ > MAX_LOGICAL_PAGE_ID) {
+        return Result<AllocatedPage>::err(
+            Error::outOfSpace("Logical page id space is exhausted"));
+    }
+
+    // Look up or create a file registry entry for this file
+    FileId file_id;
+    PageId physical_page_id;
+    
+    auto it = file_registry_.find(file_name);
+    if (it != file_registry_.end()) {
+        // File already exists, append to it
+        file_id          = it->second.first;
+        physical_page_id = it->second.second;
+        
+        if (physical_page_id >= max_pages_per_file_) {
+            return Result<AllocatedPage>::err(
+                Error::outOfSpace("File '" + file_name + "' has reached max_pages_per_file"));
+        }
+    } else {
+        // New file - assign a FileId for it
+        if (next_file_id_ == std::numeric_limits<FileId>::max()) {
+            return Result<AllocatedPage>::err(
+                Error::outOfSpace("File id space is exhausted"));
+        }
+        file_id          = next_file_id_;
+        physical_page_id = 0;
+        next_file_id_    = file_id + 1;
+        
+        // Store the reverse mapping
+        file_id_to_name_[file_id] = file_name;
+    }
+
+    const LogicalPageId logical_page_id = next_logical_page_id_;
+
+    // Write entry then header (same crash-safety ordering as allocate())
+    auto entry_result = writeEntry(logical_page_id, file_id, physical_page_id);
+    if (entry_result.isErr()) {
+        return Result<AllocatedPage>::err(entry_result.error());
+    }
+
+    auto header_result = writeHeader(logical_page_id + 1, current_file_id_, current_file_next_page_);
+    if (header_result.isErr()) {
+        return Result<AllocatedPage>::err(header_result.error());
+    }
+
+    // Update in-memory state
+    next_logical_page_id_ = logical_page_id + 1;
+    file_registry_[file_name] = {file_id, physical_page_id + 1};
+
+    AllocatedPage allocated;
+    allocated.page_id  = logical_page_id;
+    allocated.location = PhysicalLocation{data_dir_ / (file_name + DATA_FILE_EXTENSION), physical_page_id};
+    return Result<AllocatedPage>::ok(std::move(allocated));
+}
+
 Result<PhysicalLocation> ArrayPageDirectory::resolve(LogicalPageId logical_page_id) {
     std::lock_guard<std::mutex> lock(mutex_);
 
@@ -167,8 +226,16 @@ Result<PhysicalLocation> ArrayPageDirectory::resolve(LogicalPageId logical_page_
         return Result<PhysicalLocation>::err(Error::pageNotAllocated(msg.str()));
     }
 
-    return Result<PhysicalLocation>::ok(
-        PhysicalLocation{pathForFile(file_id), physical_page_id});
+    // Check if this file_id has a custom name, otherwise use the default numeric name
+    std::filesystem::path file_path;
+    auto name_it = file_id_to_name_.find(file_id);
+    if (name_it != file_id_to_name_.end()) {
+        file_path = data_dir_ / (name_it->second + DATA_FILE_EXTENSION);
+    } else {
+        file_path = pathForFile(file_id);
+    }
+
+    return Result<PhysicalLocation>::ok(PhysicalLocation{file_path, physical_page_id});
 }
 
 Result<void> ArrayPageDirectory::flush() {

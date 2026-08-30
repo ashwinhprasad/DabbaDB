@@ -159,6 +159,7 @@ public:
 
     // ── PageDirectory ─────────────────────────────────────────────────────────
     Result<AllocatedPage>    allocate() override;
+    Result<AllocatedPage>    allocateInFile(const std::string& file_name) override;
     Result<PhysicalLocation> resolve(LogicalPageId logical_page_id) override;
     Result<void>             flush() override;
     LogicalPageId            pageCount() const override;
@@ -206,6 +207,12 @@ private:
     mutable std::mutex mutex_;
 
     std::unordered_map<PageId, CachedDirectoryPage> cache_;
+
+    // File registry: maps file names to {FileId, next_page_in_file}
+    // Also maintains reverse mapping for resolve()
+    std::unordered_map<std::string, std::pair<FileId, PageId>> file_registry_;
+    std::unordered_map<FileId, std::string> file_id_to_name_;
+    FileId next_file_id_ = FIRST_DATA_FILE_ID;
 
     LogicalPageId next_logical_page_id_    = 0;
     FileId        current_file_id_         = FIRST_DATA_FILE_ID;

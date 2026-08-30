@@ -117,6 +117,11 @@ public:
     // mutablePage().
     [[nodiscard]] Result<WritePageGuard> newPage();
 
+    // Like newPage(), but allocates the page in a specific file. The file_name
+    // should be a simple name like "table_users" (no path, no extension).
+    // Use this to ensure table isolation - each table in its own file.
+    [[nodiscard]] Result<WritePageGuard> newPage(const std::string& file_name);
+
     // Writes one page through to disk if it is resident and dirty. Not an error
     // if the page is not resident. Does not fsync.
     Result<void> flushPage(LogicalPageId page_id);

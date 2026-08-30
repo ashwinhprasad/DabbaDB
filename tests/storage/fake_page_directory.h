@@ -32,6 +32,12 @@ public:
         return Result<AllocatedPage>::ok(std::move(allocated));
     }
 
+    Result<AllocatedPage> allocateInFile(const std::string& /*file_name*/) override {
+        // For testing purposes, just delegate to allocate(). This fake doesn't
+        // support multiple files - all pages go to the same test file.
+        return allocate();
+    }
+
     Result<PhysicalLocation> resolve(LogicalPageId logical_page_id) override {
         if (fail_next_resolve_.exchange(false)) {
             return Result<PhysicalLocation>::err(

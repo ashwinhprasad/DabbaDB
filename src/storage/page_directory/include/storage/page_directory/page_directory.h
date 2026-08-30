@@ -95,6 +95,14 @@ public:
     // must therefore hand back a zero-filled frame rather than reading it in.
     virtual Result<AllocatedPage> allocate() = 0;
 
+    // Allocates a page in a specific file. If the file doesn't exist yet, a new
+    // FileId is assigned to it. If it does exist, pages are appended to it.
+    // The file_name should be a simple name like "table_42" (no directory path,
+    // no extension); the directory will construct the full path internally.
+    //
+    // Like allocate(), the location is RESERVED, NOT MATERIALISED.
+    virtual Result<AllocatedPage> allocateInFile(const std::string& file_name) = 0;
+
     // Translates a logical page id to the file and page it lives in.
     //
     // Not const: an implementation may perform I/O and populate a cache here.

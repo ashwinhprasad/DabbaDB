@@ -95,11 +95,14 @@ Result<Schema> readSchema(const Page& page) {
 } // namespace
 
 TableHeap::TableHeap(storage::BufferPoolManager* bpm, LogicalPageId header_page_id,
-                      Schema schema, LogicalPageId first_page_id, LogicalPageId last_page_id)
+                      Schema schema, LogicalPageId first_page_id, LogicalPageId last_page_id,
+                      std::string file_name)
     : bpm_(bpm), header_page_id_(header_page_id), schema_(std::move(schema)),
-      first_page_id_(first_page_id), last_page_id_(last_page_id) {}
+      first_page_id_(first_page_id), last_page_id_(last_page_id),
+      file_name_(std::move(file_name)) {}
 
-Result<TableHeap> TableHeap::create(storage::BufferPoolManager& bpm, Schema schema) {
+Result<TableHeap> TableHeap::create(storage::BufferPoolManager& bpm, Schema schema,
+                                     const std::string& file_name) {
     if (schema.columnCount() > maxColumnsPerPage()) {
         return Result<TableHeap>::err(
             Error::schemaInvalid("Schema has too many columns to fit on one header page"));
@@ -110,14 +113,14 @@ Result<TableHeap> TableHeap::create(storage::BufferPoolManager& bpm, Schema sche
             "Row size " + std::to_string(record_size) + " does not fit in one page"));
     }
 
-    auto header_result = bpm.newPage();
+    auto header_result = bpm.newPage(file_name);
     if (header_result.isErr()) {
         return Result<TableHeap>::err(header_result.error());
     }
     auto                  header_guard   = header_result.take();
     const LogicalPageId   header_page_id = header_guard.pageId();
 
-    auto data_result = bpm.newPage();
+    auto data_result = bpm.newPage(file_name);
     if (data_result.isErr()) {
         return Result<TableHeap>::err(data_result.error());
     }
@@ -130,10 +133,11 @@ Result<TableHeap> TableHeap::create(storage::BufferPoolManager& bpm, Schema sche
     header_guard.drop();
 
     return Result<TableHeap>::ok(
-        TableHeap(&bpm, header_page_id, std::move(schema), data_page_id, data_page_id));
+        TableHeap(&bpm, header_page_id, std::move(schema), data_page_id, data_page_id, file_name));
 }
 
-Result<TableHeap> TableHeap::open(storage::BufferPoolManager& bpm, LogicalPageId table_id) {
+Result<TableHeap> TableHeap::open(storage::BufferPoolManager& bpm, LogicalPageId table_id,
+                                   const std::string& file_name) {
     auto header_result = bpm.fetchRead(table_id);
     if (header_result.isErr()) {
         return Result<TableHeap>::err(header_result.error());
@@ -162,7 +166,7 @@ Result<TableHeap> TableHeap::open(storage::BufferPoolManager& bpm, LogicalPageId
     const LogicalPageId last_page_id  = page.read<LogicalPageId>(LAST_PAGE_ID_OFFSET);
 
     return Result<TableHeap>::ok(
-        TableHeap(&bpm, table_id, std::move(schema), first_page_id, last_page_id));
+        TableHeap(&bpm, table_id, std::move(schema), first_page_id, last_page_id, file_name));
 }
 
 Result<RID> TableHeap::insertRow(const Row& row) {
@@ -253,7 +257,7 @@ TableIterator TableHeap::begin() const {
 }
 
 Result<void> TableHeap::appendNewDataPage() {
-    auto new_page_result = bpm_->newPage();
+    auto new_page_result = bpm_->newPage(file_name_);
     if (new_page_result.isErr()) {
         return Result<void>::err(new_page_result.error());
     }

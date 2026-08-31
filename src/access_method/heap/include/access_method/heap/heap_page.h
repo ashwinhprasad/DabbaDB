@@ -80,6 +80,19 @@ std::optional<uint16_t> insertRecord(storage::Page& page, const std::byte* recor
 // already deleted.
 bool deleteRecord(storage::Page& page, uint16_t slot_num);
 
+// Overwrites slot_num's record in place with `record_size` bytes from `record`.
+// Returns false if slot_num is out of range, tombstoned, or record_size exceeds
+// the slot's current length.
+//
+// IMPORTANT: a LIVE slot has no slack. Records grow backward from the end of the
+// page with no per-slot capacity field, so the byte after a record belongs to its
+// neighbour and the slot's capacity is exactly slotAt(page, slot_num).actualLength().
+// Shrinking a record in place therefore forfeits the difference permanently,
+// exactly as insertRecord's tombstone-reuse path does; reclaiming it needs page
+// compaction, which this layer does not do.
+bool updateRecord(storage::Page& page, uint16_t slot_num, const std::byte* record,
+                   uint16_t record_size);
+
 // Copies `record_size` bytes of slot_num's record into dest. Returns false if
 // slot_num is out of range or tombstoned.
 bool readRecord(const storage::Page& page, uint16_t slot_num, std::byte* dest,

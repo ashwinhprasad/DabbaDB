@@ -273,3 +273,30 @@ TEST(RowTest, MultipleVarCharColumnsWithDifferentLengths) {
     ASSERT_TRUE(deserialize_result.isOk());
     EXPECT_EQ(deserialize_result.value(), row);
 }
+
+// ─── Column lookup by name ────────────────────────────────────────────────────
+
+TEST(SchemaTest, IndexOfFindsEveryColumnByName) {
+    Schema schema = makeSampleSchema();
+
+    ASSERT_TRUE(schema.indexOf("id").has_value());
+    EXPECT_EQ(*schema.indexOf("id"), 0u);
+
+    for (std::size_t index = 0; index < schema.columnCount(); ++index) {
+        auto found = schema.indexOf(schema.columns()[index].name);
+        ASSERT_TRUE(found.has_value()) << schema.columns()[index].name;
+        EXPECT_EQ(*found, index);
+    }
+}
+
+TEST(SchemaTest, IndexOfReturnsNulloptForAnUnknownName) {
+    Schema schema = makeSampleSchema();
+    EXPECT_FALSE(schema.indexOf("nonexistent").has_value());
+}
+
+TEST(SchemaTest, IndexOfReturnsNulloptForAnEmptyName) {
+    // Schema::create rejects an empty column name, so no schema can ever contain
+    // one; the lookup must not match anything by accident.
+    Schema schema = makeSampleSchema();
+    EXPECT_FALSE(schema.indexOf("").has_value());
+}

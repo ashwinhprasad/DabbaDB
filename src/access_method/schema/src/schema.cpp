@@ -53,4 +53,13 @@ Result<Schema> Schema::create(std::vector<Column> columns) {
     return Result<Schema>::ok(std::move(schema));
 }
 
+std::optional<std::size_t> Schema::indexOf(const std::string& name) const {
+    for (std::size_t index = 0; index < columns_.size(); ++index) {
+        if (columns_[index].name == name) {
+            return index;
+        }
+    }
+    return std::nullopt;
+}
+
 } // namespace access_method

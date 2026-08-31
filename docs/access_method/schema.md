@@ -72,6 +72,7 @@ public:
     uint32_t                   rowSize() const; // max byte size of a serialized row
     bool                       hasVariableLengthColumns() const;
     uint32_t                   offsetOf(std::size_t index) const;
+    std::optional<std::size_t> indexOf(const std::string& name) const;
 };
 ```
 
@@ -89,6 +90,24 @@ columns, this is the upper bound (actual rows may be smaller).
 
 `hasVariableLengthColumns()` returns true if the schema contains any `VARCHAR`
 columns.
+
+### Column lookup by name
+
+`indexOf(name)` returns the column's ordinal position, or `std::nullopt` if the
+schema has no such column. It is a linear scan over `columns()` — a schema holds
+at most ~101 columns (the header-page bound documented in
+[heap.md](heap.md#header-page-layout)), so a hash map would buy nothing while
+making every `Schema` copy more expensive, and `Schema` is copied into every
+`TableHeap` and every plan node.
+
+It returns `std::optional` rather than `Result` so that `Schema` stays free of
+execution-layer error codes; callers turn `nullopt` into
+`Error::columnNotFound(...)` with their own context.
+
+The architecturally important half is *when* it gets called: **name resolution
+happens once, when a query plan is built.** Executors and expressions only ever
+see indices. See
+[plan-nodes.md](../execution/plan-nodes.md#binding-names-to-indices).
 
 ### Packed layout
 
@@ -205,5 +224,6 @@ as each `VARCHAR` field's actual length affects the offset of subsequent fields.
 | `SchemaInvalid` | Schema validation failed: empty column list, duplicate names, oversized names, `CHAR`/`VARCHAR` with `length == 0`, or non-`CHAR`/`VARCHAR` with nonzero length. |
 | `InvalidRow` | Row's value count or types don't match the schema. |
 | `RecordTooLarge` | A `CHAR` or `VARCHAR` value is longer than its column's declared (max) length. |
+| `ColumnNotFound` | Raised by *callers* of `indexOf()` when it returns `nullopt`; `Schema` itself never manufactures it. |
 
 All fallible operations return a `storage::Result<T>`; nothing throws.

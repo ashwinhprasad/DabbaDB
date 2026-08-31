@@ -66,18 +66,20 @@ See the per-module deep dives below:
 
 **What's implemented now:**
 
-- Fixed-size column types only: INT32, INT64, DOUBLE, BOOLEAN, CHAR(N).
+- Column types INT32, INT64, DOUBLE, BOOLEAN, CHAR(N) and VARCHAR(N).
 - Heap (unordered) storage with slotted pages.
-- Insert, get, delete (tombstone only; no update, no compaction).
-- Full-table scans via `TableIterator`; filtering is caller's responsibility.
+- Insert, get, update, delete (delete is a tombstone only; no compaction).
+- Full-table scans via `TableIterator`; filtering is caller's responsibility —
+  the canonical caller is now
+  [`execution::FilterExecutor`](../execution/executors.md).
 - Name → table lookup lives one layer up, in
   [`catalog::SystemCatalog`](../catalog/system-catalog.md) — `TableHeap`'s own
   identity is just the `LogicalPageId` of its header page.
 
 **Explicitly out of scope (future work):**
 
-- Variable-length columns (VARCHAR, BLOB).
-- UPDATE support.
-- Page compaction / defragmentation.
+- BLOB / large-object columns.
+- Page compaction / defragmentation. An in-place update that shrinks a record
+  forfeits the difference until the slot is reused.
 - Secondary indexes.
 - B+tree access method.

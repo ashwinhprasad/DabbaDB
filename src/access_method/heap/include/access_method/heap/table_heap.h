@@ -54,6 +54,24 @@ public:
     // Fails with RecordNotFound if rid does not refer to a live row.
     storage::Result<Row> getRow(RID rid);
 
+    // Replaces the row at `rid` with `row`, and returns the RID it now lives at.
+    //
+    // If the new serialized form fits the existing slot -- always true for a
+    // schema with no VARCHAR columns, since every row is then the same size --
+    // the record is overwritten in place and the SAME rid comes back. Otherwise
+    // the row is re-inserted elsewhere and a NEW rid comes back. Callers must not
+    // assume RID stability across an update.
+    //
+    // IMPORTANT: the relocating path inserts the new version BEFORE tombstoning
+    // the old one. Without a WAL the pair cannot be made atomic, and a transient
+    // duplicate (which re-running the delete resolves) is strictly better than
+    // the lost row a failed insert after a successful delete would leave. Peak
+    // space for the row is doubled for the duration.
+    //
+    // Fails with RecordNotFound if rid does not refer to a live row, or with
+    // InvalidRow / RecordTooLarge if `row` does not match schema().
+    storage::Result<RID> updateRow(RID rid, const Row& row);
+
     // Tombstones the slot; the space is reused by a future insertRow. Fails
     // with RecordNotFound if rid does not refer to a live row.
     storage::Result<void> deleteRow(RID rid);

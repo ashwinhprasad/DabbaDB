@@ -21,6 +21,7 @@ find_package(GTest REQUIRED)
 add_subdirectory(src/storage)
 add_subdirectory(src/access_method)
 add_subdirectory(src/catalog)
+add_subdirectory(src/execution)
 
 # Main executable
 add_executable(dabbadb src/main.cpp)

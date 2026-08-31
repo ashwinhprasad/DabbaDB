@@ -29,6 +29,12 @@ struct Error {
         TableNotFound,        // no catalog entry for the requested table name
         DuplicateTable,       // a catalog entry already exists for this table name
         CatalogCorrupted,     // catalog bootstrap/open invariant violated
+
+        // Query execution (see docs/execution/).
+        TypeMismatch,           // an expression compared/combined incompatible value types
+        ColumnNotFound,         // no column with the requested name in this schema
+        PlanInvalid,            // a malformed plan tree: null child, wrong arity, bad arg counts
+        ExecutorNotInitialized, // next() called before init()
     };
 
     Code        code;
@@ -53,6 +59,10 @@ struct Error {
     static Error tableNotFound(const std::string& msg)     { return {Code::TableNotFound,      msg}; }
     static Error duplicateTable(const std::string& msg)    { return {Code::DuplicateTable,     msg}; }
     static Error catalogCorrupted(const std::string& msg)  { return {Code::CatalogCorrupted,   msg}; }
+    static Error typeMismatch(const std::string& msg)      { return {Code::TypeMismatch,       msg}; }
+    static Error columnNotFound(const std::string& msg)    { return {Code::ColumnNotFound,     msg}; }
+    static Error planInvalid(const std::string& msg)       { return {Code::PlanInvalid,        msg}; }
+    static Error executorNotInitialized(const std::string& msg){ return {Code::ExecutorNotInitialized, msg}; }
 };
 
 template <typename T>

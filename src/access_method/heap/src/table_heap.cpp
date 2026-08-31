@@ -230,6 +230,61 @@ Result<Row> TableHeap::getRow(RID rid) {
     return Row::deserialize(schema_, buffer.data());
 }
 
+Result<RID> TableHeap::updateRow(RID rid, const Row& row) {
+    // RIDs should only reference data pages, not the header page.
+    if (rid.page_id == header_page_id_) {
+        return Result<RID>::err(Error::recordNotFound("RID does not refer to a live row"));
+    }
+
+    std::vector<std::byte> buffer(schema_.rowSize());
+    auto serialize_result = row.serialize(schema_, buffer.data());
+    if (serialize_result.isErr()) {
+        return Result<RID>::err(serialize_result.error());
+    }
+    const uint16_t new_size = static_cast<uint16_t>(serialize_result.take());
+
+    {
+        auto guard_result = bpm_->fetchWrite(rid.page_id);
+        if (guard_result.isErr()) {
+            return Result<RID>::err(guard_result.error());
+        }
+        auto guard = guard_result.take();
+
+        // Check before dirtying: mutablePage() would mark the frame dirty even on
+        // a failed update otherwise.
+        if (rid.slot_num >= heap_page::slotCount(guard.page())) {
+            return Result<RID>::err(Error::recordNotFound("RID does not refer to a live row"));
+        }
+        heap_page::SlotEntry slot = heap_page::slotAt(guard.page(), rid.slot_num);
+        if (slot.isDeleted()) {
+            return Result<RID>::err(Error::recordNotFound("RID does not refer to a live row"));
+        }
+
+        if (new_size <= slot.actualLength()) {
+            heap_page::updateRecord(guard.mutablePage(), rid.slot_num, buffer.data(), new_size);
+            return Result<RID>::ok(rid);
+        }
+        // The new record is too big for its slot, so it has to move. Fall through
+        // with the guard released -- see below.
+    }
+
+    // REENTRANCY: the write guard above MUST be out of scope before this point.
+    // insertRow() takes its own fetchWrite(last_page_id_), and rid.page_id ==
+    // last_page_id_ is the ordinary case for a recently-appended row; holding
+    // both would self-deadlock on the frame's latch.
+    auto insert_result = insertRow(row);
+    if (insert_result.isErr()) {
+        return Result<RID>::err(insert_result.error());
+    }
+    const RID new_rid = insert_result.take();
+
+    auto delete_result = deleteRow(rid);
+    if (delete_result.isErr()) {
+        return Result<RID>::err(delete_result.error());
+    }
+    return Result<RID>::ok(new_rid);
+}
+
 Result<void> TableHeap::deleteRow(RID rid) {
     // RIDs should only reference data pages, not the header page.
     if (rid.page_id == header_page_id_) {

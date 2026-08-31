@@ -51,6 +51,19 @@ Name → table lookup, sitting above the access methods.
 - [System Catalog](catalog/system-catalog.md) — `pg_tables`/`pg_columns`
   schemas, the bootstrap invariant, `registerTable`/`listTables`/`getTableInfo`
 
+### Query Execution
+
+Turning a plan into row movement: the Volcano pull model.
+
+- **[Execution Overview](execution/README.md)** — how the pieces fit together,
+  the pull-model walkthrough
+- [Plan Nodes](execution/plan-nodes.md) — `SeqScan`, `Filter`, `Project`,
+  `Insert`, `Update`, `Delete`; output-schema derivation and name binding
+- [Expressions](execution/expressions.md) — `ColumnValue`, `Constant`,
+  `Comparison`, `Logic`, `Arithmetic`; the type-promotion rules
+- [Executors](execution/executors.md) — the `init()`/`next()` protocol,
+  `ExecutionContext`, and the Halloween problem
+
 ## Quick Reference
 
 ### Key Abstractions
@@ -69,6 +82,11 @@ Name → table lookup, sitting above the access methods.
 | Access Method | `TableHeap` | Unordered table (slotted pages) |
 | Access Method | `TableIterator` | Forward cursor over live rows |
 | Catalog | `SystemCatalog` | Table/column metadata: `registerTable`, `listTables`, `getTableInfo` |
+| Execution | `AbstractPlanNode` | Immutable description of one query step |
+| Execution | `AbstractExpression` | Pure `(Row, Schema) -> Result<Value>` |
+| Execution | `AbstractExecutor` | Volcano operator: `init()`, `next(Tuple*)` |
+| Execution | `Tuple` | A `Row` plus the `RID` it came from |
+| Execution | `ExecutionContext` | `BufferPoolManager&` + `SystemCatalog&` + one `TableHeap` per table |
 
 ### Common Patterns
 
@@ -103,7 +121,7 @@ Row row = row_result.take();
 int32_t id = std::get<int32_t>(row.get(0));
 ```
 
-**Scanning with a filter:**
+**Scanning with a filter, by hand:**
 
 ```cpp
 for (auto it = heap.begin(); it.isValid(); it.next()) {
@@ -115,27 +133,63 @@ for (auto it = heap.begin(); it.isValid(); it.next()) {
 }
 ```
 
+**Running the same query through the executor** (see
+[docs/execution/](execution/README.md)):
+
+```cpp
+// SELECT name FROM users WHERE balance > 100.0
+const Schema& users = /* the table's schema, e.g. from resolveTable() */;
+
+auto predicate = ComparisonExpression::create(
+    ComparisonType::GT,
+    ColumnValueExpression::create(users, "balance").take(),
+    ConstantExpression::create(Value{100.0})).take();
+
+auto scan    = SeqScanPlanNode::create(catalog, "users").take();
+auto filter  = FilterPlanNode::create(std::move(scan), std::move(predicate)).take();
+
+std::vector<AbstractExpression::Ref> projected;
+projected.push_back(ColumnValueExpression::create(users, "name").take());
+auto plan = ProjectPlanNode::create(std::move(filter), std::move(projected),
+                                    {"name"}).take();
+
+ExecutionContext context(bpm, catalog);
+ExecutionEngine  engine(&context);
+
+auto result = engine.execute(plan.get());
+for (const Row& row : result.value()) {
+    // std::get<std::string>(row.get(0))
+}
+```
+
 ## Status and Future Work
 
 **What's working:**
 
 - Complete storage engine: disk I/O, logical page directory, buffer pool with
   clock replacement.
-- Heap access method: fixed-size rows, insert/get/delete (tombstone only),
+- Heap access method: fixed- and variable-length rows, insert/get/update/delete,
   full-table scans.
 - System catalog: table/column metadata (`registerTable`, `listTables`,
   `getTableInfo`), bootstrapped via fixed well-known header page ids.
-- Comprehensive test suite (84 tests as of this writing).
+- Query execution: physical plan nodes, an expression tree, and Volcano-model
+  executors for scan/filter/project/insert/update/delete.
+- Comprehensive test suite (232 tests as of this writing; run `ctest -N` for the
+  current count).
 
 **Not yet implemented:**
 
-- Variable-length columns (VARCHAR, BLOB).
-- UPDATE support (only insert/delete).
-- Page compaction / defragmentation (not needed for fixed-size rows).
+- BLOB / large-object columns.
+- Page compaction / defragmentation — an in-place update that shrinks a record
+  forfeits the difference until the slot is reused.
 - Secondary indexes.
 - B+tree access method.
-- Query execution (parser, planner, executor).
+- SQL parser, binder, and query optimizer — plans are built by hand today.
+- Joins, aggregation, sort, limit; `NULL` and three-valued logic.
 - Transactions, concurrency control, WAL.
+- Reopening a database in a new process: `ArrayPageDirectory`'s file-name registry
+  is in-memory only, so named table files cannot be resolved after the directory
+  is reopened.
 - Network protocol / client drivers.
 
 ## Contributing

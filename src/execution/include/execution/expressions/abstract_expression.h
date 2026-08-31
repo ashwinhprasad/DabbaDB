@@ -1,0 +1,49 @@
+// src/execution/include/execution/expressions/abstract_expression.h
+#pragma once
+
+#include "access_method/schema/column.h"
+#include "access_method/schema/row.h"
+#include "access_method/schema/schema.h"
+#include "storage/common/result.h"
+
+#include <cstdint>
+#include <memory>
+
+namespace execution {
+
+// One node of a scalar expression tree, evaluated once per input row.
+//
+// Every expression knows its result type statically (returnType/returnLength).
+// That is what lets ProjectPlanNode build its output Schema without running the
+// query, and what lets FilterPlanNode reject a non-boolean predicate when the
+// plan is built rather than on the first row.
+//
+// LIFETIME: children are owned. The whole tree is owned by the plan node holding
+// it, and must outlive every executor built from that plan.
+class AbstractExpression {
+public:
+    using Ref = std::unique_ptr<AbstractExpression>;
+
+    virtual ~AbstractExpression() = default;
+
+    AbstractExpression(const AbstractExpression&)            = delete;
+    AbstractExpression& operator=(const AbstractExpression&) = delete;
+
+    // Computes this expression's value for `row`, which must conform to
+    // `schema`. Fails with InvalidRow if it does not, or TypeMismatch if an
+    // operand's runtime type is incompatible with the operator.
+    virtual storage::Result<access_method::Value>
+        evaluate(const access_method::Row&    row,
+                 const access_method::Schema& schema) const = 0;
+
+    virtual access_method::ColumnType returnType() const = 0;
+
+    // Declared width for CHAR/VARCHAR results; 0 for every other type, matching
+    // Column::length's contract.
+    virtual uint32_t returnLength() const { return 0; }
+
+protected:
+    AbstractExpression() = default;
+};
+
+} // namespace execution

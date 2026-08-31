@@ -25,7 +25,12 @@ docs/
 │   ├── README.md
 │   ├── schema.md
 │   └── heap.md
-└── catalog/                     # catalog documentation
+├── catalog/                     # catalog documentation
+│   ├── README.md
+│   └── system-catalog.md
+└── execution/                   # query execution documentation
     ├── README.md
-    └── system-catalog.md
+    ├── plan-nodes.md
+    ├── expressions.md
+    └── executors.md
 ```

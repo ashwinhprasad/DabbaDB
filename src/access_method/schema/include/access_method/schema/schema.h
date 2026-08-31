@@ -5,6 +5,8 @@
 #include "storage/common/result.h"
 
 #include <cstdint>
+#include <optional>
+#include <string>
 #include <vector>
 
 namespace access_method {
@@ -25,7 +27,18 @@ public:
 
     const std::vector<Column>& columns() const { return columns_; }
     std::size_t                columnCount() const { return columns_.size(); }
-    
+
+    // Ordinal position of the column named `name`, or nullopt if this schema has
+    // no such column. A linear scan over columns(): schemas are small (bounded by
+    // what fits on one table header page, ~101 columns) and callers resolve names
+    // once, when a query plan is built, never once per row.
+    //
+    // Returns std::optional rather than storage::Result so that Schema stays free
+    // of execution-layer error codes; callers turn nullopt into
+    // Error::columnNotFound with their own context.
+    std::optional<std::size_t> indexOf(const std::string& name) const;
+
+
     // Maximum byte size of a serialized row. For schemas with variable-length
     // columns (VARCHAR), this is the upper bound; actual rows may be smaller.
     // For schemas with only fixed-size columns, this is the exact row size.

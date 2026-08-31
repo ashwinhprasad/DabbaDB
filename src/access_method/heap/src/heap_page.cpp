@@ -99,6 +99,23 @@ std::optional<uint16_t> insertRecord(Page& page, const std::byte* record, uint16
     return count;
 }
 
+bool updateRecord(Page& page, uint16_t slot_num, const std::byte* record,
+                  uint16_t record_size) {
+    if (slot_num >= slotCount(page)) {
+        return false;
+    }
+    SlotEntry entry = slotAt(page, slot_num);
+    if (entry.isDeleted() || record_size > entry.actualLength()) {
+        return false;
+    }
+    std::memcpy(page.raw() + entry.offset, record, record_size);
+    // The record keeps its original offset; only its length shrinks. The
+    // forfeited tail stays inside this slot's extent, so no neighbouring record
+    // is disturbed and free_space_offset does not move.
+    writeSlot(page, slot_num, entry.offset, record_size);
+    return true;
+}
+
 bool deleteRecord(Page& page, uint16_t slot_num) {
     if (slot_num >= slotCount(page)) {
         return false;

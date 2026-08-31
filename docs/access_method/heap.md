@@ -180,9 +180,12 @@ fit.
 ```cpp
 class TableHeap {
 public:
-    static storage::Result<TableHeap> create(storage::BufferPoolManager& bpm, Schema schema);
+    static storage::Result<TableHeap> create(storage::BufferPoolManager& bpm,
+                                              Schema                      schema,
+                                              const std::string&          file_name);
     static storage::Result<TableHeap> open(storage::BufferPoolManager& bpm,
-                                            storage::LogicalPageId       table_id);
+                                            storage::LogicalPageId      table_id,
+                                            const std::string&          file_name);
 
     bool                    isValid() const;
     storage::LogicalPageId tableId() const;
@@ -190,6 +193,7 @@ public:
 
     storage::Result<RID>  insertRow(const Row& row);
     storage::Result<Row>  getRow(RID rid);
+    storage::Result<RID>  updateRow(RID rid, const Row& row);
     storage::Result<void> deleteRow(RID rid);
 
     TableIterator begin() const;
@@ -247,6 +251,45 @@ responsible for remembering `tableId()` and passing it to `open()` later.
 - Call `heap_page::readRecord` / `heap_page::deleteRecord`.
 - Return `RecordNotFound` if the slot is out of range or tombstoned.
 
+### updateRow()
+
+Serializes the new row first, then decides which of two paths to take.
+
+**In place**, when the new record fits the existing slot
+(`new_size <= slot.actualLength()`):
+
+- `heap_page::updateRecord` overwrites the bytes at the slot's existing offset and
+  rewrites the slot's length field.
+- The **RID does not change**.
+- For a schema with no `VARCHAR` column this is always the path taken, because
+  every row serializes to exactly `schema.rowSize()` bytes.
+- Shrinking forfeits the difference permanently. A live slot has no slack —
+  records grow backward from the end of the page and the byte after a record
+  belongs to its neighbour — so the slot's capacity is exactly its current length,
+  and reclaiming the tail would need page compaction. This is the same trade-off
+  the tombstone-preserves-length scheme already makes (see
+  [Deletion](#slot-directory)).
+
+**Relocating**, when it does not fit — the `VARCHAR`-grows case:
+
+- The new version is inserted elsewhere via `insertRow`, then the old slot is
+  tombstoned via `deleteRow`.
+- The **RID changes**, and the new one is returned. Callers must not assume RID
+  stability across an update. This is precisely what makes the
+  [Halloween problem](../execution/executors.md#the-halloween-problem) reachable
+  one layer up.
+- The insert happens **before** the delete. Without a WAL the pair cannot be made
+  atomic, and a transient duplicate — which re-running the delete resolves — is
+  strictly better than the lost row a failed insert after a successful delete
+  would leave. Peak space for the row is doubled for the duration.
+
+> **Reentrancy.** The relocating path must release its write guard on
+> `rid.page_id` before calling `insertRow`, which takes its own
+> `fetchWrite(last_page_id_)`. For a recently appended row those are the same
+> page, and holding both would self-deadlock on the frame's latch. This is the
+> only place in the engine where that hazard is live;
+> `TableHeapTest.UpdateRowOnTheLastPageDoesNotDeadlock` guards it.
+
 ### appendNewDataPage()
 
 1. `bpm.newPage()` — allocates a fresh logical page.
@@ -298,15 +341,19 @@ for (auto it = heap.begin(); it.isValid(); it.next()) {
 `row()` lazily `fetchRead`s the current page, `heap_page::readRecord`s the slot,
 and `Row::deserialize`s it. Filtering is the **caller's responsibility** — the
 iterator itself has no predicate concept. Apply filters in the loop body and
-`continue` / `break` as needed.
+`continue` / `break` as needed. The canonical caller is now
+[`execution::FilterExecutor`](../execution/executors.md#filterexecutor).
+
+**LIFETIME:** a `TableIterator` holds a raw `const Schema*` pointing into the
+`TableHeap` that produced it. The heap must outlive every iterator taken from it.
 
 ## Error handling
 
 | Error Code | Condition |
 |---|---|
 | `SchemaInvalid` | Schema doesn't fit on one header page, or was malformed (see [schema.md](schema.md)). |
-| `RecordTooLarge` | Row size + overhead doesn't fit in one data page. |
-| `RecordNotFound` | An RID's slot is out of range or tombstoned. |
+| `RecordTooLarge` | Row size + overhead doesn't fit in one data page, or a CHAR/VARCHAR value exceeds its declared length. |
+| `RecordNotFound` | An RID's slot is out of range or tombstoned — including an `updateRow` or `deleteRow` against a row that has already gone. |
 | `TableCorrupted` | Header page's `magic` / `version` / `record_size` doesn't match expectations. |
 | `InvalidRow` | Row's value count/types don't match the schema (see [schema.md](schema.md)). |
 

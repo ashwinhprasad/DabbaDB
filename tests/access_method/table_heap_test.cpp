@@ -456,3 +456,157 @@ TEST_F(TableHeapTest, MultipleTablesGetSeparatePhysicalFiles) {
     EXPECT_TRUE(loc2_result.value().file_path.string().find("table_2.dbb") != std::string::npos)
         << "Table 2 should be in table_2.dbb but is in " << loc2_result.value().file_path;
 }
+
+// ─── updateRow ────────────────────────────────────────────────────────────────
+
+TEST_F(TableHeapTest, UpdateRowRewritesAFixedSizeRowInPlaceAndKeepsItsRid) {
+    // sampleSchema() has no VARCHAR column, so every row serializes to exactly
+    // rowSize() bytes and the new record always fits its existing slot.
+    TableHeap heap = createSampleTable();
+
+    auto insert_result = heap.insertRow(
+        Row(std::vector<Value>{int32_t{1}, std::string{"alice"}, 3.5, true}));
+    ASSERT_TRUE(insert_result.isOk()) << insert_result.error().message;
+    RID original = insert_result.take();
+
+    Row updated(std::vector<Value>{int32_t{2}, std::string{"bob"}, 9.5, false});
+    auto update_result = heap.updateRow(original, updated);
+    ASSERT_TRUE(update_result.isOk()) << update_result.error().message;
+    EXPECT_TRUE(update_result.value() == original);
+
+    auto get_result = heap.getRow(original);
+    ASSERT_TRUE(get_result.isOk()) << get_result.error().message;
+    EXPECT_EQ(get_result.value(), updated);
+}
+
+TEST_F(TableHeapTest, UpdateRowOnTheLastPageDoesNotDeadlock) {
+    // The relocating path calls insertRow(), which takes its own write latch on
+    // last_page_id_. A freshly inserted row lives on exactly that page, so the
+    // existing guard must be dropped first or this self-deadlocks.
+    auto schema_result = Schema::create({
+        Column{"id", ColumnType::INT32, 0},
+        Column{"data", ColumnType::VARCHAR, 100},
+    });
+    ASSERT_TRUE(schema_result.isOk()) << schema_result.error().message;
+    auto heap_result = TableHeap::create(*bpm_, schema_result.take(), "update_last_page");
+    ASSERT_TRUE(heap_result.isOk()) << heap_result.error().message;
+    TableHeap heap = heap_result.take();
+
+    auto insert_result =
+        heap.insertRow(Row(std::vector<Value>{int32_t{1}, std::string{"short"}}));
+    ASSERT_TRUE(insert_result.isOk()) << insert_result.error().message;
+    RID rid = insert_result.take();
+
+    // Growing the value forces the relocating path on the very page the row
+    // already lives on -- which is also the table's append target.
+    Row grown(std::vector<Value>{int32_t{1}, std::string(90, 'x')});
+    auto update_result = heap.updateRow(rid, grown);
+    ASSERT_TRUE(update_result.isOk()) << update_result.error().message;
+
+    auto get_result = heap.getRow(update_result.value());
+    ASSERT_TRUE(get_result.isOk()) << get_result.error().message;
+    EXPECT_EQ(get_result.value(), grown);
+}
+
+TEST_F(TableHeapTest, UpdateRowShrinkingAVarCharStaysInPlace) {
+    auto schema_result = Schema::create({
+        Column{"id", ColumnType::INT32, 0},
+        Column{"data", ColumnType::VARCHAR, 100},
+    });
+    ASSERT_TRUE(schema_result.isOk()) << schema_result.error().message;
+    auto heap_result = TableHeap::create(*bpm_, schema_result.take(), "update_shrink");
+    ASSERT_TRUE(heap_result.isOk()) << heap_result.error().message;
+    TableHeap heap = heap_result.take();
+
+    auto insert_result =
+        heap.insertRow(Row(std::vector<Value>{int32_t{1}, std::string(80, 'x')}));
+    ASSERT_TRUE(insert_result.isOk()) << insert_result.error().message;
+    RID original = insert_result.take();
+
+    Row shrunk(std::vector<Value>{int32_t{1}, std::string{"tiny"}});
+    auto update_result = heap.updateRow(original, shrunk);
+    ASSERT_TRUE(update_result.isOk()) << update_result.error().message;
+    EXPECT_TRUE(update_result.value() == original);
+
+    auto get_result = heap.getRow(original);
+    ASSERT_TRUE(get_result.isOk()) << get_result.error().message;
+    EXPECT_EQ(get_result.value(), shrunk);
+}
+
+TEST_F(TableHeapTest, UpdateRowGrowingAVarCharRelocatesTheRow) {
+    auto schema_result = Schema::create({
+        Column{"id", ColumnType::INT32, 0},
+        Column{"data", ColumnType::VARCHAR, 100},
+    });
+    ASSERT_TRUE(schema_result.isOk()) << schema_result.error().message;
+    auto heap_result = TableHeap::create(*bpm_, schema_result.take(), "update_grow");
+    ASSERT_TRUE(heap_result.isOk()) << heap_result.error().message;
+    TableHeap heap = heap_result.take();
+
+    // A second row after the first, so the grown record cannot simply extend
+    // into free space at its old offset.
+    auto first = heap.insertRow(Row(std::vector<Value>{int32_t{1}, std::string{"short"}}));
+    ASSERT_TRUE(first.isOk()) << first.error().message;
+    RID original = first.take();
+    ASSERT_TRUE(heap.insertRow(Row(std::vector<Value>{int32_t{2}, std::string{"other"}})).isOk());
+
+    Row grown(std::vector<Value>{int32_t{1}, std::string(90, 'x')});
+    auto update_result = heap.updateRow(original, grown);
+    ASSERT_TRUE(update_result.isOk()) << update_result.error().message;
+    RID relocated = update_result.take();
+
+    EXPECT_FALSE(relocated == original) << "a grown row must move to a new slot";
+
+    auto get_result = heap.getRow(relocated);
+    ASSERT_TRUE(get_result.isOk()) << get_result.error().message;
+    EXPECT_EQ(get_result.value(), grown);
+
+    // The old slot is tombstoned, and the table still holds exactly two rows.
+    auto old_result = heap.getRow(original);
+    ASSERT_TRUE(old_result.isErr());
+    EXPECT_EQ(old_result.error().code, Error::Code::RecordNotFound);
+
+    std::size_t live = 0;
+    for (auto it = heap.begin(); it.isValid(); it.next()) {
+        ++live;
+    }
+    EXPECT_EQ(live, 2u);
+}
+
+TEST_F(TableHeapTest, UpdateRowOnADeletedRidFails) {
+    TableHeap heap = createSampleTable();
+
+    auto insert_result = heap.insertRow(
+        Row(std::vector<Value>{int32_t{1}, std::string{"alice"}, 3.5, true}));
+    ASSERT_TRUE(insert_result.isOk()) << insert_result.error().message;
+    RID rid = insert_result.take();
+    ASSERT_TRUE(heap.deleteRow(rid).isOk());
+
+    auto result = heap.updateRow(
+        rid, Row(std::vector<Value>{int32_t{2}, std::string{"bob"}, 1.0, false}));
+    ASSERT_TRUE(result.isErr());
+    EXPECT_EQ(result.error().code, Error::Code::RecordNotFound);
+}
+
+TEST_F(TableHeapTest, UpdateRowOnAnUnknownRidFails) {
+    TableHeap heap = createSampleTable();
+
+    auto result = heap.updateRow(
+        RID{heap.tableId(), 999},
+        Row(std::vector<Value>{int32_t{1}, std::string{"alice"}, 3.5, true}));
+    ASSERT_TRUE(result.isErr());
+    EXPECT_EQ(result.error().code, Error::Code::RecordNotFound);
+}
+
+TEST_F(TableHeapTest, UpdateRowRejectsARowThatDoesNotMatchTheSchema) {
+    TableHeap heap = createSampleTable();
+
+    auto insert_result = heap.insertRow(
+        Row(std::vector<Value>{int32_t{1}, std::string{"alice"}, 3.5, true}));
+    ASSERT_TRUE(insert_result.isOk()) << insert_result.error().message;
+
+    auto result = heap.updateRow(insert_result.take(),
+                                 Row(std::vector<Value>{int32_t{1}, std::string{"alice"}}));
+    ASSERT_TRUE(result.isErr());
+    EXPECT_EQ(result.error().code, Error::Code::InvalidRow);
+}

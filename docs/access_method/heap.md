@@ -217,9 +217,9 @@ insert, retrieve, and delete rows.
 5. Returns a `TableHeap` whose `tableId()` is the header page's
    `LogicalPageId`.
 
-**There is no table catalog yet**, so the caller (tests, and eventually a real
-catalog) is responsible for remembering `tableId()` and passing it to `open()`
-later.
+**There is no name → table lookup built into `TableHeap` itself** — the caller
+(tests, or [`catalog::SystemCatalog`](../catalog/system-catalog.md)) is
+responsible for remembering `tableId()` and passing it to `open()` later.
 
 ### open()
 

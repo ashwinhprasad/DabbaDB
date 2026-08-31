@@ -13,10 +13,10 @@ namespace access_method {
 // slotted data pages (see heap_page.h), preceded by one header page holding
 // the schema and the chain's first/last page ids.
 //
-// There is no table catalog yet. A table's identity IS tableId() — the
-// LogicalPageId of its header page. Callers (tests, and eventually a real
-// catalog) are responsible for remembering it across a TableHeap::create()
-// and passing it to a later TableHeap::open().
+// A table's identity IS tableId() — the LogicalPageId of its header page.
+// TableHeap itself has no notion of a table name; callers remember tableId()
+// (and file_name) across a create()/open() pair, typically via
+// catalog::SystemCatalog (see docs/catalog/system-catalog.md).
 class TableHeap {
 public:
     // An invalid sentinel, required so Result<TableHeap> can value-initialize.

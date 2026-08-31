@@ -70,14 +70,13 @@ See the per-module deep dives below:
 - Heap (unordered) storage with slotted pages.
 - Insert, get, delete (tombstone only; no update, no compaction).
 - Full-table scans via `TableIterator`; filtering is caller's responsibility.
-- No table catalog yet — a table's identity is the `LogicalPageId` of its header
-  page, which callers (tests, and eventually a real catalog) are responsible for
-  persisting.
+- Name → table lookup lives one layer up, in
+  [`catalog::SystemCatalog`](../catalog/system-catalog.md) — `TableHeap`'s own
+  identity is just the `LogicalPageId` of its header page.
 
 **Explicitly out of scope (future work):**
 
 - Variable-length columns (VARCHAR, BLOB).
-- Table catalog (name → table id mapping).
 - UPDATE support.
 - Page compaction / defragmentation.
 - Secondary indexes.

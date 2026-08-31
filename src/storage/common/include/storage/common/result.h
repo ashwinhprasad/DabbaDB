@@ -26,6 +26,9 @@ struct Error {
         RecordNotFound,       // a RID's slot is out of range or tombstoned
         TableCorrupted,       // bad magic/version on a table's header page
         InvalidRow,           // a row's value count/types don't match its schema
+        TableNotFound,        // no catalog entry for the requested table name
+        DuplicateTable,       // a catalog entry already exists for this table name
+        CatalogCorrupted,     // catalog bootstrap/open invariant violated
     };
 
     Code        code;
@@ -47,6 +50,9 @@ struct Error {
     static Error recordNotFound(const std::string& msg)    { return {Code::RecordNotFound,     msg}; }
     static Error tableCorrupted(const std::string& msg)    { return {Code::TableCorrupted,     msg}; }
     static Error invalidRow(const std::string& msg)        { return {Code::InvalidRow,         msg}; }
+    static Error tableNotFound(const std::string& msg)     { return {Code::TableNotFound,      msg}; }
+    static Error duplicateTable(const std::string& msg)    { return {Code::DuplicateTable,     msg}; }
+    static Error catalogCorrupted(const std::string& msg)  { return {Code::CatalogCorrupted,   msg}; }
 };
 
 template <typename T>

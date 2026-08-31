@@ -42,6 +42,15 @@ Table-level storage: schemas, rows, and the heap (slotted-page) organization.
 - [Heap Access Method](access_method/heap.md) — slotted-page layout, `RID`,
   `TableHeap`, `TableIterator`, header page structure
 
+### Catalog
+
+Name → table lookup, sitting above the access methods.
+
+- **[Catalog Overview](catalog/README.md)** — how the catalog reuses the heap
+  access method for its own bookkeeping
+- [System Catalog](catalog/system-catalog.md) — `pg_tables`/`pg_columns`
+  schemas, the bootstrap invariant, `registerTable`/`listTables`/`getTableInfo`
+
 ## Quick Reference
 
 ### Key Abstractions
@@ -57,8 +66,9 @@ Table-level storage: schemas, rows, and the heap (slotted-page) organization.
 | Access Method | `Schema` | Table column layout (names, types, offsets) |
 | Access Method | `Row` | One row's typed values (serialize/deserialize) |
 | Access Method | `RID` | `{page_id, slot_num}` — one row's address |
-| Access Method | `TableHeap` | Unordered table (slotted pages, no catalog yet) |
+| Access Method | `TableHeap` | Unordered table (slotted pages) |
 | Access Method | `TableIterator` | Forward cursor over live rows |
+| Catalog | `SystemCatalog` | Table/column metadata: `registerTable`, `listTables`, `getTableInfo` |
 
 ### Common Patterns
 
@@ -69,9 +79,12 @@ auto schema_result = Schema::create({
     Column{"id", ColumnType::INT32, 0},
     Column{"name", ColumnType::CHAR, 32},
 });
-auto heap_result = TableHeap::create(bpm, schema_result.take());
+auto heap_result = TableHeap::create(bpm, schema_result.take(), "table_users");
 TableHeap heap = heap_result.take();
-LogicalPageId table_id = heap.tableId(); // caller keeps this; no catalog yet
+LogicalPageId table_id = heap.tableId();
+
+// Make it discoverable by name (see docs/catalog/system-catalog.md):
+catalog.registerTable("users", "table_users", table_id, heap.schema());
 ```
 
 **Inserting a row:**
@@ -110,12 +123,13 @@ for (auto it = heap.begin(); it.isValid(); it.next()) {
   clock replacement.
 - Heap access method: fixed-size rows, insert/get/delete (tombstone only),
   full-table scans.
-- Comprehensive test suite (63 tests as of this writing).
+- System catalog: table/column metadata (`registerTable`, `listTables`,
+  `getTableInfo`), bootstrapped via fixed well-known header page ids.
+- Comprehensive test suite (84 tests as of this writing).
 
 **Not yet implemented:**
 
 - Variable-length columns (VARCHAR, BLOB).
-- Table catalog (name → table id mapping).
 - UPDATE support (only insert/delete).
 - Page compaction / defragmentation (not needed for fixed-size rows).
 - Secondary indexes.

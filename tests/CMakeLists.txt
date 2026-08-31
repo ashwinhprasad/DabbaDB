@@ -6,7 +6,7 @@ include(GoogleTest)   # provides gtest_discover_tests; enable_testing() lives in
 # libraries and GoogleTest, and registers its cases individually with CTest.
 function(add_gtest target)
     add_executable(${target} ${ARGN})
-    target_link_libraries(${target} PRIVATE storage access_method GTest::gtest GTest::gtest_main)
+    target_link_libraries(${target} PRIVATE storage access_method catalog GTest::gtest GTest::gtest_main)
     # So that test sources can include helpers like "fake_page_directory.h".
     target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/storage)
     gtest_discover_tests(${target})
@@ -18,3 +18,4 @@ add_gtest(page_guard_test           storage/page_guard_test.cpp)
 add_gtest(buffer_pool_manager_test  storage/buffer_pool_manager_test.cpp)
 add_gtest(schema_test               access_method/schema_test.cpp)
 add_gtest(table_heap_test           access_method/table_heap_test.cpp)
+add_gtest(system_catalog_test       catalog/system_catalog_test.cpp)

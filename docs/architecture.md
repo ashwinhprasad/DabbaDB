@@ -6,6 +6,12 @@ alternative implementation is expected (e.g. the page directory).
 
 ```
                       ┌──────────────────────────┐
+                      │        catalog            │   SystemCatalog (pg_tables, pg_columns)
+                      │  (name -> table lookup)   │
+                      └────────────┬─────────────┘
+                                   │ TableHeap::create / open, insertRow, TableIterator
+                                   ▼
+                      ┌──────────────────────────┐
                       │   access_method_heap      │   TableHeap, TableIterator (slotted pages)
                       │   access_method_schema    │   Schema, Row DTOs
                       └────────────┬─────────────┘
@@ -41,6 +47,8 @@ Each box above is a separate CMake target, built as its own static library
 (`storage_common` and `access_method` are header-only/`INTERFACE` aggregates):
 
 ```
+src/catalog/                # catalog — SystemCatalog, TableInfo, ColumnInfo
+
 src/access_method/
 ├── CMakeLists.txt          # aggregates schema + heap into `access_method`
 ├── schema/                 # access_method_schema — Column, Schema, Row
@@ -63,6 +71,8 @@ Every submodule follows the same shape:
 - `access_method_heap` → `access_method_schema` → `storage_common`
 - `access_method_heap` → `storage_buffer_pool` → `storage_page_directory` →
   `storage_disk` → `storage_common`
+- `catalog` → `access_method_heap` (and `storage_page_directory`, for the
+  bootstrap invariant check)
 
 The storage engine has no knowledge of tables or schemas; access methods are the
 first layer that understands "a row of typed values."
@@ -70,6 +80,11 @@ first layer that understands "a row of typed values."
 ## Detailed documentation
 
 See [docs/](index.md) for the full documentation index.
+
+**Catalog** ([catalog/README.md](catalog/README.md)):
+
+- [System catalog](catalog/system-catalog.md) — pg_tables/pg_columns,
+  bootstrap invariant, registerTable/listTables/getTableInfo
 
 **Storage engine** ([storage/README.md](storage/README.md)):
 

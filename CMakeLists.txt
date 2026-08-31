@@ -20,6 +20,7 @@ find_package(GTest REQUIRED)
 # Modules (each is a static library)
 add_subdirectory(src/storage)
 add_subdirectory(src/access_method)
+add_subdirectory(src/catalog)
 
 # Main executable
 add_executable(dabbadb src/main.cpp)

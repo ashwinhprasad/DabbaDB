@@ -21,8 +21,11 @@ docs/
 │   ├── page-directory.md
 │   ├── buffer-pool-manager.md
 │   └── page-guard.md
-└── access_method/              # access method documentation
+├── access_method/               # access method documentation
+│   ├── README.md
+│   ├── schema.md
+│   └── heap.md
+└── catalog/                     # catalog documentation
     ├── README.md
-    ├── schema.md
-    └── heap.md
+    └── system-catalog.md
 ```

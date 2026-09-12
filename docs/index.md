@@ -174,7 +174,7 @@ for (const Row& row : result.value()) {
   `getTableInfo`), bootstrapped via fixed well-known header page ids.
 - Query execution: physical plan nodes, an expression tree, and Volcano-model
   executors for scan/filter/project/insert/update/delete.
-- Comprehensive test suite (232 tests as of this writing; run `ctest -N` for the
+- Comprehensive test suite (237 tests as of this writing; run `ctest -N` for the
   current count).
 
 **Not yet implemented:**
@@ -187,9 +187,6 @@ for (const Row& row : result.value()) {
 - SQL parser, binder, and query optimizer — plans are built by hand today.
 - Joins, aggregation, sort, limit; `NULL` and three-valued logic.
 - Transactions, concurrency control, WAL.
-- Reopening a database in a new process: `ArrayPageDirectory`'s file-name registry
-  is in-memory only, so named table files cannot be resolved after the directory
-  is reopened.
 - Network protocol / client drivers.
 
 ## Contributing

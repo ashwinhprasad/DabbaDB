@@ -111,15 +111,12 @@ public:
     [[nodiscard]] Result<ReadPageGuard>  fetchRead(LogicalPageId page_id);
     [[nodiscard]] Result<WritePageGuard> fetchWrite(LogicalPageId page_id);
 
-    // Allocates a new logical page via the PageDirectory, installs a zero-filled
-    // frame for it, and returns it exclusively latched. The frame is installed
-    // already dirty, so the page reaches disk even if the caller never calls
-    // mutablePage().
-    [[nodiscard]] Result<WritePageGuard> newPage();
-
-    // Like newPage(), but allocates the page in a specific file. The file_name
-    // should be a simple name like "table_users" (no path, no extension).
-    // Use this to ensure table isolation - each table in its own file.
+    // Allocates a new logical page in a specific file via the PageDirectory,
+    // installs a zero-filled frame for it, and returns it exclusively latched.
+    // The frame is installed already dirty, so the page reaches disk even if
+    // the caller never calls mutablePage(). file_name should be a simple name
+    // like "table_users" (no path, no extension); use it to keep each table in
+    // its own file.
     [[nodiscard]] Result<WritePageGuard> newPage(const std::string& file_name);
 
     // Writes one page through to disk if it is resident and dirty. Not an error

@@ -82,38 +82,6 @@ Result<WritePageGuard> BufferPoolManager::fetchWrite(LogicalPageId page_id) {
                        &frames_[frame_index].page, &frames_[frame_index].is_dirty));
 }
 
-Result<WritePageGuard> BufferPoolManager::newPage() {
-    // Off-latch: allocate() takes the directory's own lock and touches disk.
-    auto allocated_result = page_directory_.allocate();
-    if (allocated_result.isErr()) {
-        return Result<WritePageGuard>::err(allocated_result.error());
-    }
-    const AllocatedPage allocated = allocated_result.value();
-
-    {
-        // Reserve exactly as the miss path does. A freshly allocated id cannot
-        // already be present, in page_table_ or in loading_.
-        std::lock_guard<std::mutex> lock(latch_);
-        loading_.insert(allocated.page_id);
-        stats_.misses += 1;
-    }
-
-    // zero_fill: the directory RESERVED this location but wrote nothing there,
-    // so reading it would fail with InvalidPageNumber (past EOF).
-    auto frame_result = loadIntoFrame(allocated.page_id, allocated.location,
-                                      /*zero_fill=*/true);
-    if (frame_result.isErr()) {
-        return Result<WritePageGuard>::err(frame_result.error());
-    }
-
-    const FrameId frame_index = frame_result.value();
-    frames_[frame_index].latch.lock();
-
-    return Result<WritePageGuard>::ok(
-        WritePageGuard(this, frame_index, allocated.page_id,
-                       &frames_[frame_index].page, &frames_[frame_index].is_dirty));
-}
-
 Result<WritePageGuard> BufferPoolManager::newPage(const std::string& file_name) {
     // Off-latch: allocateInFile() takes the directory's own lock and touches disk.
     auto allocated_result = page_directory_.allocateInFile(file_name);

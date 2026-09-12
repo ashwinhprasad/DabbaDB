@@ -15,7 +15,7 @@ docker compose exec dev bash
 cd build && ctest --output-on-failure
 ```
 
-Expected output: `100% tests passed, 0 tests failed out of 232` (as of this
+Expected output: `100% tests passed, 0 tests failed out of 237` (as of this
 writing). `gtest_discover_tests` registers every GoogleTest case with CTest
 individually, which is why the count is in the hundreds rather than one per
 binary. For the current number:

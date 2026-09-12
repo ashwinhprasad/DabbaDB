@@ -97,7 +97,7 @@ TEST_F(SystemCatalogTest, BootstrapThenOpenReopensCleanly) {
 }
 
 TEST_F(SystemCatalogTest, BootstrapFailsIfPageDirectoryNotEmpty) {
-    ASSERT_TRUE(bpm_->newPage().isOk());
+    ASSERT_TRUE(bpm_->newPage("scratch").isOk());
 
     auto result = SystemCatalog::bootstrap(*bpm_, *directory_);
     ASSERT_TRUE(result.isErr());

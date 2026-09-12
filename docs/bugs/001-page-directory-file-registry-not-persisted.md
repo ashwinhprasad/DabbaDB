@@ -1,10 +1,37 @@
 # BUG-001: `ArrayPageDirectory`'s file-name registry is never persisted
 
-Status: **open** · Severity: **critical (data loss)** · Component:
+Status: **fixed** (2026-09-12) · Severity: **critical (data loss)** · Component:
 `storage_page_directory` ·
 Source: [array_page_directory.cpp](/src/storage/page_directory/src/array_page_directory.cpp),
 [array_page_directory.h](/src/storage/page_directory/include/storage/page_directory/array_page_directory.h)
 · Found: 2026-09-01, while adding the execution layer
+
+## Resolution
+
+Fixed via route 1 from [Suggested fix](#suggested-fix): a file-name table,
+`data_dir/file_registry.dbb`, durably maps each `FileId` to the name it was
+registered with and to how many pages have been appended to it so far.
+`ArrayPageDirectory::open()` replays it to rebuild `file_registry_` and
+`file_id_to_name_` on every open, and derives `next_file_id_` from the
+registry's own record count instead of a separately-persisted counter —
+closing Defect 2 by construction, since there is now exactly one durable
+counter for file ids. See [docs/storage/page-directory.md](../storage/page-directory.md#on-disk-file-registry-file_registrydbb)
+for the on-disk format and the crash-safety ordering, and
+`tests/storage/page_directory_test.cpp` (`NamedFileRegistrySurvivesReopen`,
+`FileIdsAreNotReusedAfterReopen`, `PersistsAcrossReopen`) for the regression
+coverage the original report called for.
+
+As part of the same change, the anonymous (un-named) `allocate()` path — which
+predated `allocateInFile()` and was already redundant with it — was removed
+from `PageDirectory`/`ArrayPageDirectory`/`BufferPoolManager` entirely, so
+every page now belongs to a named file and there is only one allocation path
+to reason about. `tests/execution/executor_test.cpp`'s `recycleBufferPool()`
+now performs a genuine restart (rebuilding `ArrayPageDirectory` and
+`DiskManager`, not just `BufferPoolManager`) instead of the documented
+workaround below, which is no longer needed.
+
+The analysis below is kept as-written for historical context; it describes the
+bug as originally found, before the fix.
 
 ## Summary
 

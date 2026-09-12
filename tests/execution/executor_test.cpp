@@ -52,10 +52,11 @@ protected:
         fs::remove_all(test_dir_);
         fs::create_directories(test_dir_);
 
-        auto directory_result = ArrayPageDirectory::open(dm_, test_dir_);
+        dm_ = std::make_unique<DiskManager>();
+        auto directory_result = ArrayPageDirectory::open(*dm_, test_dir_);
         ASSERT_TRUE(directory_result.isOk()) << directory_result.error().message;
         directory_ = directory_result.take();
-        bpm_       = std::make_unique<BufferPoolManager>(16, dm_, *directory_, NO_FLUSHER);
+        bpm_       = std::make_unique<BufferPoolManager>(16, *dm_, *directory_, NO_FLUSHER);
 
         // bootstrap() requires pageCount() == 0, so it has to be the very first
         // thing done to a fresh directory.
@@ -73,25 +74,30 @@ protected:
         fs::remove_all(test_dir_);
     }
 
-    // Throws away every cached page and rebuilds the catalog and context on top
-    // of a cold buffer pool, so that anything read afterwards must have come off
-    // disk rather than out of a frame. Exercises the SystemCatalog::open path
-    // too, which SetUp's bootstrap() never touches.
+    // Throws away every cached page, the page directory, and the disk manager,
+    // then rebuilds everything on top of a cold buffer pool -- a genuine
+    // process restart, not just an empty cache. Exercises the
+    // SystemCatalog::open path too, which SetUp's bootstrap() never touches.
     //
-    // NOTE: the ArrayPageDirectory instance deliberately survives. Its
-    // file-id-to-name registry is in-memory only (see
-    // ArrayPageDirectory::pathForFile, which falls back to the numeric "<id>.dbb"
-    // convention), so reopening the directory itself cannot currently resolve a
-    // named table file. That is a page-directory durability gap, not an execution
-    // one; until it is fixed, a cold buffer pool is the strongest restart this
-    // layer can honestly assert.
+    // Recreating directory_ and dm_ (rather than just bpm_) is the point: it is
+    // what proves ArrayPageDirectory's file-name registry survives a restart
+    // (see docs/bugs/001-page-directory-file-registry-not-persisted.md). Before
+    // that fix, this method deliberately kept the ArrayPageDirectory instance
+    // alive because its name registry was in-memory only and a real reopen
+    // could not resolve a named table file.
     void recycleBufferPool() {
         ASSERT_TRUE(bpm_->flushAll().isOk());
         ctx_.reset();
         catalog_.reset();
-        bpm_.reset(); // the destructor flushes anything still dirty
+        bpm_.reset();       // the destructor flushes anything still dirty
+        directory_.reset();
+        dm_.reset();        // must go too, or its cached fstreams mask a cold read
 
-        bpm_ = std::make_unique<BufferPoolManager>(16, dm_, *directory_, NO_FLUSHER);
+        dm_ = std::make_unique<DiskManager>();
+        auto directory_result = ArrayPageDirectory::open(*dm_, test_dir_);
+        ASSERT_TRUE(directory_result.isOk()) << directory_result.error().message;
+        directory_ = directory_result.take();
+        bpm_       = std::make_unique<BufferPoolManager>(16, *dm_, *directory_, NO_FLUSHER);
 
         auto catalog_result = SystemCatalog::open(*bpm_);
         ASSERT_TRUE(catalog_result.isOk()) << catalog_result.error().message;
@@ -339,7 +345,11 @@ protected:
     }
 
     fs::path                            test_dir_;
-    DiskManager                         dm_;
+    // A pointer, not a plain member: recycleBufferPool() destroys and
+    // recreates it to force a genuine cold start, and reusing a live
+    // DiskManager would keep its cached fstream handles open -- the reopen
+    // path would never actually re-read anything from disk.
+    std::unique_ptr<DiskManager>        dm_;
     std::unique_ptr<ArrayPageDirectory> directory_;
     std::unique_ptr<BufferPoolManager>  bpm_;
     std::unique_ptr<SystemCatalog>      catalog_;

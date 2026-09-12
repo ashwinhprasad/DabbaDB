@@ -59,7 +59,7 @@ TEST_F(PageGuardTest, DefaultConstructedGuardIsInvalid) {
 TEST_F(PageGuardTest, DropIsIdempotent) {
     BufferPoolManager bpm(4, dm_, *directory_, NO_FLUSHER);
 
-    auto result = bpm.newPage();
+    auto result = bpm.newPage("data");
     ASSERT_TRUE(result.isOk()) << result.error().message;
     auto guard = result.take();
 
@@ -74,7 +74,7 @@ TEST_F(PageGuardTest, MoveConstructionTransfersOwnership) {
     // destination failed to, the pin accounting below would be wrong.
     BufferPoolManager bpm(1, dm_, *directory_, NO_FLUSHER);
 
-    auto result = bpm.newPage();
+    auto result = bpm.newPage("data");
     ASSERT_TRUE(result.isOk()) << result.error().message;
     auto original = result.take();
     const LogicalPageId page_id = original.pageId();
@@ -86,31 +86,31 @@ TEST_F(PageGuardTest, MoveConstructionTransfersOwnership) {
     EXPECT_EQ(moved.pageId(), page_id);
 
     // The one frame is still pinned by `moved`, so nothing can be evicted.
-    auto blocked = bpm.newPage();
+    auto blocked = bpm.newPage("data");
     ASSERT_TRUE(blocked.isErr());
     EXPECT_EQ(blocked.error().code, Error::Code::BufferPoolFull);
 
     moved.drop();
 
     // Exactly one release happened, so the frame is now reusable.
-    auto after = bpm.newPage();
+    auto after = bpm.newPage("data");
     EXPECT_TRUE(after.isOk()) << after.error().message;
 }
 
 TEST_F(PageGuardTest, MoveAssignmentDropsPrevious) {
     BufferPoolManager bpm(2, dm_, *directory_, NO_FLUSHER);
 
-    auto first_result = bpm.newPage();
+    auto first_result = bpm.newPage("data");
     ASSERT_TRUE(first_result.isOk()) << first_result.error().message;
     auto first = first_result.take();
 
-    auto second_result = bpm.newPage();
+    auto second_result = bpm.newPage("data");
     ASSERT_TRUE(second_result.isOk()) << second_result.error().message;
     auto second = second_result.take();
     const LogicalPageId second_id = second.pageId();
 
     // Both frames are pinned right now.
-    auto blocked = bpm.newPage();
+    auto blocked = bpm.newPage("data");
     ASSERT_TRUE(blocked.isErr());
     EXPECT_EQ(blocked.error().code, Error::Code::BufferPoolFull);
 
@@ -120,14 +120,14 @@ TEST_F(PageGuardTest, MoveAssignmentDropsPrevious) {
     EXPECT_EQ(first.pageId(), second_id);
     EXPECT_FALSE(second.isValid());
 
-    auto after = bpm.newPage();
+    auto after = bpm.newPage("data");
     EXPECT_TRUE(after.isOk()) << after.error().message;
 }
 
 TEST_F(PageGuardTest, SelfMoveAssignmentIsSafe) {
     BufferPoolManager bpm(2, dm_, *directory_, NO_FLUSHER);
 
-    auto result = bpm.newPage();
+    auto result = bpm.newPage("data");
     ASSERT_TRUE(result.isOk()) << result.error().message;
     auto guard = result.take();
     const LogicalPageId page_id = guard.pageId();
@@ -148,7 +148,7 @@ TEST_F(PageGuardTest, MutablePageMarksDirtyAndPersists) {
     {
         BufferPoolManager bpm(4, dm_, *directory_, NO_FLUSHER);
 
-        auto result = bpm.newPage();
+        auto result = bpm.newPage("data");
         ASSERT_TRUE(result.isOk()) << result.error().message;
         auto guard = result.take();
         guard.mutablePage().write<uint32_t>(0, 0xDEADBEEF);
@@ -169,7 +169,7 @@ TEST_F(PageGuardTest, ReadingThroughWriteGuardDoesNotDirty) {
     BufferPoolManager bpm(1, dm_, *directory_, NO_FLUSHER);
 
     {
-        auto result = bpm.newPage();
+        auto result = bpm.newPage("data");
         ASSERT_TRUE(result.isOk()) << result.error().message;
         auto guard = result.take();
         guard.mutablePage().write<uint32_t>(0, 1);
@@ -186,7 +186,7 @@ TEST_F(PageGuardTest, ReadingThroughWriteGuardDoesNotDirty) {
         EXPECT_EQ(guard.page().read<uint32_t>(0), 1u);
     }
 
-    auto forced = bpm.newPage(); // evicts the single frame
+    auto forced = bpm.newPage("data"); // evicts the single frame
     ASSERT_TRUE(forced.isOk()) << forced.error().message;
     forced.take().drop();
 
@@ -202,7 +202,7 @@ TEST_F(PageGuardTest, ResultTakeYieldsWorkingGuard) {
     // The take()-not-value() idiom: guards are move-only, and value() returns a
     // const reference that cannot yield ownership. Binding the Result to a named
     // local first is what keeps take()'s T&& from dangling.
-    auto result = bpm.newPage();
+    auto result = bpm.newPage("data");
     ASSERT_TRUE(result.isOk()) << result.error().message;
     auto guard = result.take();
 

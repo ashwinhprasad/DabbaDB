@@ -86,15 +86,6 @@ public:
 
     // ── Public API ────────────────────────────────────────────────────────────
 
-    // Reserves the next logical page id and durably records a backing location
-    // for it. The returned id is never reused.
-    //
-    // IMPORTANT: the location is RESERVED, NOT MATERIALISED. Nothing has been
-    // written there yet, so DiskManager::readPage on it fails with
-    // InvalidPageNumber until somebody writes it. BufferPoolManager::newPage()
-    // must therefore hand back a zero-filled frame rather than reading it in.
-    virtual Result<AllocatedPage> allocate() = 0;
-
     // Allocates a page in a specific file. If the file doesn't exist yet, a new
     // FileId is assigned to it. If it does exist, pages are appended to it.
     // The file_name should be a simple name like "table_42" (no directory path,

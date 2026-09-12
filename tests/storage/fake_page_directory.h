@@ -16,26 +16,23 @@ namespace storage {
 // resolve() fail on demand, so the buffer pool's load-failure recovery path
 // would otherwise be unreachable from a test.
 //
-// Like the real thing, allocate() RESERVES a location without materialising it,
-// so the buffer pool still has to zero-fill new pages rather than read them.
+// Like the real thing, allocateInFile() RESERVES a location without
+// materialising it, so the buffer pool still has to zero-fill new pages rather
+// than read them.
 class FakePageDirectory final : public PageDirectory {
 public:
     explicit FakePageDirectory(std::filesystem::path file_path)
         : file_path_(std::move(file_path)) {}
 
-    Result<AllocatedPage> allocate() override {
+    Result<AllocatedPage> allocateInFile(const std::string& /*file_name*/) override {
+        // For testing purposes, ignore file_name entirely. This fake doesn't
+        // support multiple files - all pages go to the same test file.
         std::lock_guard<std::mutex> lock(mutex_);
         AllocatedPage allocated;
         allocated.page_id  = next_page_id_;
         allocated.location = PhysicalLocation{file_path_, static_cast<PageId>(next_page_id_)};
         next_page_id_ += 1;
         return Result<AllocatedPage>::ok(std::move(allocated));
-    }
-
-    Result<AllocatedPage> allocateInFile(const std::string& /*file_name*/) override {
-        // For testing purposes, just delegate to allocate(). This fake doesn't
-        // support multiple files - all pages go to the same test file.
-        return allocate();
     }
 
     Result<PhysicalLocation> resolve(LogicalPageId logical_page_id) override {

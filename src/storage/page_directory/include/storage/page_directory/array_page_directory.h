@@ -23,7 +23,11 @@ namespace storage {
 // 0x4170ECD1B0ADBBDA, which is not equal to itself, so a foreign-endian file
 // fails the magic check instead of being silently misread.
 inline constexpr uint64_t DIRECTORY_MAGIC          = 0xDABBADB0D1EC7041ULL;
-inline constexpr uint32_t DIRECTORY_FORMAT_VERSION = 1;
+// v2 dropped the per-directory current_file_id/current_file_next_page fields
+// (dead once the anonymous, un-named allocate() path was removed — every page
+// now belongs to a named file) and moved file-name persistence out to
+// file_registry.dbb. See FILE_REGISTRY_MAGIC below and BUG-001.
+inline constexpr uint32_t DIRECTORY_FORMAT_VERSION = 2;
 
 inline constexpr const char* DIRECTORY_FILE_NAME = "directory.dbb";
 inline constexpr const char* DATA_FILE_EXTENSION = ".dbb";
@@ -63,16 +67,71 @@ inline constexpr std::size_t HEADER_PAGE_SIZE_OFFSET              = 12;  // uint
 inline constexpr std::size_t HEADER_ENTRY_SIZE_OFFSET             = 16;  // uint32_t
 inline constexpr std::size_t HEADER_ENTRIES_PER_PAGE_OFFSET       = 20;  // uint32_t
 inline constexpr std::size_t HEADER_NEXT_LOGICAL_PAGE_OFFSET      = 24;  // LogicalPageId
-inline constexpr std::size_t HEADER_CURRENT_FILE_ID_OFFSET        = 28;  // FileId
-inline constexpr std::size_t HEADER_CURRENT_FILE_NEXT_PAGE_OFFSET = 32;  // PageId
 inline constexpr std::size_t HEADER_MAX_PAGES_PER_FILE_OFFSET     = 36;  // uint32_t
-// Offsets 40, 44, 48 are reserved and written as zero in format v1. They are
-// earmarked for a free-list head, a free-list count, and a header checksum.
+// Offsets 28, 32, 40, 44, 48 are reserved and written as zero in format v2.
+// 28/32 used to hold current_file_id/current_file_next_page for the anonymous
+// allocate() path; 40/44/48 are earmarked for a free-list head, a free-list
+// count, and a header checksum.
 //
-// Deliberately NOT stored: a separate next_file_id (under a monotonic allocator
-// it is always current_file_id + 1, and storing both creates a field pair that
-// can disagree — a corruption state with no recovery rule) and num_allocated
-// (equal to next_logical_page_id while there is no free()).
+// Deliberately NOT stored here: next_file_id (derived on load from
+// file_registry.dbb's own record count — see FILE_REGISTRY_HEADER_COUNT_OFFSET
+// — so there is exactly one durable counter for file ids, not two that can
+// disagree) and num_allocated (equal to next_logical_page_id while there is no
+// free()).
+
+// ─── File registry (on-disk name table) ────────────────────────────────────────
+
+// directory.dbb's entries only ever store a FileId, never a name — the name
+// that FileId stands for lives here instead, in its own file, so a reopened
+// directory can rebuild file_registry_/file_id_to_name_ rather than starting
+// them empty (BUG-001).
+inline constexpr const char* FILE_REGISTRY_FILE_NAME = "file_registry.dbb";
+
+inline constexpr uint64_t FILE_REGISTRY_MAGIC          = 0xDABBADB0F11EEC71ULL;
+inline constexpr uint32_t FILE_REGISTRY_FORMAT_VERSION = 1;
+
+// One fixed-width record per FileId, indexed directly by
+// (file_id - FIRST_DATA_FILE_ID) — the same flat-array trick the directory
+// entry table uses for logical ids. FileIds are handed out sequentially by
+// allocateInFile(), so the occupied slots are always a contiguous, gap-free
+// prefix; the header's `count` field is simultaneously "how many files have
+// ever been registered" and "next_file_id - FIRST_DATA_FILE_ID", which is what
+// lets next_file_id_ be derived on load instead of persisted as a second,
+// possibly-disagreeing counter.
+inline constexpr std::size_t FILE_REGISTRY_NAME_CAPACITY = 60; // bytes, incl. NUL
+inline constexpr std::size_t FILE_REGISTRY_ENTRY_SIZE    = 64;
+inline constexpr std::size_t ENTRIES_PER_REGISTRY_PAGE   = PAGE_SIZE / FILE_REGISTRY_ENTRY_SIZE;
+
+inline constexpr PageId FILE_REGISTRY_HEADER_PAGE_ID      = 0;
+inline constexpr PageId FILE_REGISTRY_FIRST_ENTRY_PAGE_ID = 1;
+
+inline constexpr std::size_t REGISTRY_ENTRY_NAME_OFFSET      = 0;                       // char[60]
+inline constexpr std::size_t REGISTRY_ENTRY_NEXT_PAGE_OFFSET = FILE_REGISTRY_NAME_CAPACITY; // PageId
+
+// Longest file name storable in one record (the capacity minus the NUL).
+inline constexpr std::size_t FILE_REGISTRY_MAX_NAME_LENGTH = FILE_REGISTRY_NAME_CAPACITY - 1;
+
+static_assert(PAGE_SIZE % FILE_REGISTRY_ENTRY_SIZE == 0,
+              "Registry entries must tile a page exactly.");
+static_assert(REGISTRY_ENTRY_NEXT_PAGE_OFFSET + sizeof(PageId) == FILE_REGISTRY_ENTRY_SIZE,
+              "The name and next-page fields must exactly fill the 64-byte stride.");
+
+inline constexpr std::size_t REGISTRY_HEADER_MAGIC_OFFSET            = 0;  // uint64_t
+inline constexpr std::size_t REGISTRY_HEADER_VERSION_OFFSET          = 8;  // uint32_t
+inline constexpr std::size_t REGISTRY_HEADER_ENTRY_SIZE_OFFSET       = 12; // uint32_t
+inline constexpr std::size_t REGISTRY_HEADER_ENTRIES_PER_PAGE_OFFSET = 16; // uint32_t
+inline constexpr std::size_t REGISTRY_HEADER_COUNT_OFFSET            = 20; // uint32_t
+
+// Which physical page of file_registry.dbb holds this file id's record.
+constexpr PageId registryPageIdFor(FileId file_id) {
+    return static_cast<PageId>((file_id - FIRST_DATA_FILE_ID) / ENTRIES_PER_REGISTRY_PAGE)
+         + FILE_REGISTRY_FIRST_ENTRY_PAGE_ID;
+}
+
+// Byte offset of the record within that page.
+constexpr std::size_t registryEntryOffsetFor(FileId file_id) {
+    return ((file_id - FIRST_DATA_FILE_ID) % ENTRIES_PER_REGISTRY_PAGE) * FILE_REGISTRY_ENTRY_SIZE;
+}
 
 // ─── Allocation geometry ──────────────────────────────────────────────────────
 
@@ -158,15 +217,10 @@ public:
     ArrayPageDirectory& operator=(ArrayPageDirectory&&)      = delete;
 
     // ── PageDirectory ─────────────────────────────────────────────────────────
-    Result<AllocatedPage>    allocate() override;
     Result<AllocatedPage>    allocateInFile(const std::string& file_name) override;
     Result<PhysicalLocation> resolve(LogicalPageId logical_page_id) override;
     Result<void>             flush() override;
     LogicalPageId            pageCount() const override;
-
-    // Path of the data file backing a given file id. Public for tests; clients
-    // should use resolve() and stay ignorant of the naming convention.
-    std::filesystem::path pathForFile(FileId file_id) const;
 
 private:
     struct CachedDirectoryPage {
@@ -180,9 +234,7 @@ private:
 
     // Every helper below assumes mutex_ is already held by the caller.
     Result<void>                 loadOrInitialiseHeader();
-    Result<void>                 writeHeader(LogicalPageId next_logical_page_id,
-                                             FileId        current_file_id,
-                                             PageId        current_file_next_page);
+    Result<void>                 writeHeader(LogicalPageId next_logical_page_id);
     Result<CachedDirectoryPage*> loadDirectoryPage(PageId directory_page_id);
     Result<void>                 writeEntry(LogicalPageId logical_page_id,
                                             FileId        file_id,
@@ -190,9 +242,26 @@ private:
     Result<void>                 flushDirtyPages();
     Result<void>                 evictIfOversized();
 
+    // ── File registry (file_registry.dbb) ─────────────────────────────────────
+    // Same read/write/cache/evict shape as the directory helpers above, applied
+    // to the file-name table instead of the logical-id entry table. Kept as
+    // separate methods rather than parameterising the directory helpers: the
+    // two tables have different record layouts (a name + a page counter vs. two
+    // page ids) and different replay logic, so sharing code would mean routing
+    // through a common shape that fits neither well.
+    Result<void>                 loadOrInitialiseFileRegistry();
+    Result<void>                 writeRegistryHeader(FileId registered_file_count);
+    Result<CachedDirectoryPage*> loadRegistryPage(PageId registry_page_id);
+    Result<void>                 writeRegistryRecord(FileId             file_id,
+                                                      const std::string& file_name,
+                                                      PageId             next_page_in_file);
+    Result<void>                 flushRegistryDirtyPages();
+    Result<void>                 evictRegistryIfOversized();
+
     DiskManager&          disk_manager_;
     std::filesystem::path data_dir_;
     std::filesystem::path directory_path_;
+    std::filesystem::path file_registry_path_;
 
     // A single coarse mutex guarding the cache and all header state. This is a
     // decision, not an oversight: the directory is tiny and cold compared to the
@@ -208,15 +277,17 @@ private:
 
     std::unordered_map<PageId, CachedDirectoryPage> cache_;
 
-    // File registry: maps file names to {FileId, next_page_in_file}
-    // Also maintains reverse mapping for resolve()
+    // In-memory view of file_registry.dbb, rebuilt by loadOrInitialiseFileRegistry()
+    // on every open(): maps file name -> {FileId, next physical page to append}.
+    // file_id_to_name_ is the reverse direction, used by resolve().
     std::unordered_map<std::string, std::pair<FileId, PageId>> file_registry_;
-    std::unordered_map<FileId, std::string> file_id_to_name_;
+    std::unordered_map<FileId, std::string>                    file_id_to_name_;
     FileId next_file_id_ = FIRST_DATA_FILE_ID;
 
+    std::unordered_map<PageId, CachedDirectoryPage> registry_cache_;
+    PageId registry_pages_on_disk_ = 0;
+
     LogicalPageId next_logical_page_id_    = 0;
-    FileId        current_file_id_         = FIRST_DATA_FILE_ID;
-    PageId        current_file_next_page_  = 0;
     PageId        max_pages_per_file_      = MAX_PAGES_PER_FILE;
     PageId        directory_pages_on_disk_ = 0;
 };

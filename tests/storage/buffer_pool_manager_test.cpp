@@ -43,7 +43,7 @@ protected:
 
     // Allocates a page, stamps a value at offset 0, and returns its id.
     LogicalPageId makePage(BufferPoolManager& bpm, uint32_t value) {
-        auto result = bpm.newPage();
+        auto result = bpm.newPage("data");
         EXPECT_TRUE(result.isOk()) << result.error().message;
         auto guard = result.take();
         const LogicalPageId page_id = guard.pageId();
@@ -99,22 +99,22 @@ TEST_F(BufferPoolManagerTest, HitDoesNotTouchDisk) {
 TEST_F(BufferPoolManagerTest, PinPreventsEviction) {
     BufferPoolManager bpm(2, dm_, *directory_, NO_FLUSHER);
 
-    auto first_result = bpm.newPage();
+    auto first_result = bpm.newPage("data");
     ASSERT_TRUE(first_result.isOk()) << first_result.error().message;
     auto first = first_result.take();
 
-    auto second_result = bpm.newPage();
+    auto second_result = bpm.newPage("data");
     ASSERT_TRUE(second_result.isOk()) << second_result.error().message;
     auto second = second_result.take();
 
     // Both frames pinned: there is nothing left to evict.
-    auto blocked = bpm.newPage();
+    auto blocked = bpm.newPage("data");
     ASSERT_TRUE(blocked.isErr());
     EXPECT_EQ(blocked.error().code, Error::Code::BufferPoolFull);
 
     first.drop();
 
-    auto after = bpm.newPage();
+    auto after = bpm.newPage("data");
     EXPECT_TRUE(after.isOk()) << after.error().message;
 }
 
@@ -124,7 +124,7 @@ TEST_F(BufferPoolManagerTest, EvictionWritesBackDirtyPage) {
     const LogicalPageId first_id = makePage(bpm, 0x11111111);
 
     // Forces the single frame to be evicted, writing the dirty page back.
-    auto forced = bpm.newPage();
+    auto forced = bpm.newPage("data");
     ASSERT_TRUE(forced.isOk()) << forced.error().message;
     forced.take().drop();
 
@@ -153,7 +153,7 @@ TEST_F(BufferPoolManagerTest, ClockGivesSecondChance) {
 
     const uint64_t misses_before = bpm.stats().misses;
 
-    auto fourth = bpm.newPage(); // must evict somebody
+    auto fourth = bpm.newPage("data"); // must evict somebody
     ASSERT_TRUE(fourth.isOk()) << fourth.error().message;
     fourth.take().drop();
     ASSERT_GE(bpm.stats().evictions, 1u);
@@ -183,7 +183,7 @@ TEST_F(BufferPoolManagerTest, LoadFailureReleasesFrame) {
     // Evict first_id from the pool so the following fetch is a cache miss and
     // must call resolve() — without this the hit path returns early and the
     // fault injection has no effect.
-    { auto tmp = bpm.newPage(); ASSERT_TRUE(tmp.isOk()); tmp.take().drop(); }
+    { auto tmp = bpm.newPage("data"); ASSERT_TRUE(tmp.isOk()); tmp.take().drop(); }
 
     directory_->failNextResolve();
     auto failed = bpm.fetchRead(first_id);
@@ -202,7 +202,7 @@ TEST_F(BufferPoolManagerTest, LoadFailureReleasesFrame) {
 TEST_F(BufferPoolManagerTest, DestructorFlushesDirtyPages) {
     {
         BufferPoolManager bpm(4, dm_, *directory_, NO_FLUSHER);
-        auto result = bpm.newPage();
+        auto result = bpm.newPage("data");
         ASSERT_TRUE(result.isOk()) << result.error().message;
         auto guard = result.take();
         guard.mutablePage().write<uint32_t>(0, 0xFEEDFACE);
@@ -218,7 +218,7 @@ TEST_F(BufferPoolManagerTest, BackgroundFlusherPersistsWithoutExplicitFlush) {
     BufferPoolManager bpm(4, dm_, *directory_, BufferPoolManager::Duration{20});
 
     {
-        auto result = bpm.newPage();
+        auto result = bpm.newPage("data");
         ASSERT_TRUE(result.isOk()) << result.error().message;
         auto guard = result.take();
         guard.mutablePage().write<uint32_t>(0, 0xABCDEF01);
@@ -249,7 +249,7 @@ TEST_F(BufferPoolManagerTest, FlusherShutdownIsPrompt) {
     const auto start = SteadyClock::now();
     {
         BufferPoolManager bpm(4, dm_, *directory_, BufferPoolManager::Duration{10000});
-        auto result = bpm.newPage();
+        auto result = bpm.newPage("data");
         ASSERT_TRUE(result.isOk()) << result.error().message;
         result.take().drop();
     }
@@ -347,7 +347,7 @@ TEST_F(BufferPoolManagerTest, ConcurrencySmokeTestUnderPressure) {
 
     std::vector<LogicalPageId> page_ids;
     for (int i = 0; i < PAGES; ++i) {
-        auto result = bpm.newPage();
+        auto result = bpm.newPage("data");
         ASSERT_TRUE(result.isOk()) << result.error().message;
         auto guard = result.take();
         page_ids.push_back(guard.pageId());
@@ -444,10 +444,12 @@ TEST_F(BufferPoolManagerTest, WorksOverArrayPageDirectory) {
 
         BufferPoolManager bpm(2, dm, *directory, NO_FLUSHER);
 
-        // More pages than frames, and enough to roll over into a second data
-        // file, so eviction and file rollover both happen.
+        // More pages than frames, so eviction happens; and enough to fill
+        // multiple named files (max_pages_per_file=4 each), so a multi-file
+        // directory is exercised too.
         for (uint32_t i = 0; i < 10; ++i) {
-            auto result = bpm.newPage();
+            const std::string file_name = "data" + std::to_string(i / 4);
+            auto result = bpm.newPage(file_name);
             ASSERT_TRUE(result.isOk()) << result.error().message;
             auto guard = result.take();
             ids.push_back(guard.pageId());
@@ -469,7 +471,8 @@ TEST_F(BufferPoolManagerTest, WorksOverArrayPageDirectory) {
         EXPECT_EQ(result.take().page().read<uint32_t>(0), 0x1000 + i);
     }
 
-    // The rollover really happened: file 2 exists alongside file 1.
-    EXPECT_TRUE(fs::exists(data_dir / "1.dbb"));
-    EXPECT_TRUE(fs::exists(data_dir / "2.dbb"));
+    // All three named files really exist (10 pages / 4 per file).
+    EXPECT_TRUE(fs::exists(data_dir / "data0.dbb"));
+    EXPECT_TRUE(fs::exists(data_dir / "data1.dbb"));
+    EXPECT_TRUE(fs::exists(data_dir / "data2.dbb"));
 }

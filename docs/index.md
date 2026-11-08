@@ -11,6 +11,7 @@ documentation.
 - [Installation](installation.md) — building from source inside a Docker dev
   container
 - [Running Tests](running-tests.md) — using `ctest` and individual test binaries
+- [Debugging](DEBUGGING.md) — GDB via VSCode and `DLOG` debug logging
 
 ### Architecture
 

@@ -29,6 +29,7 @@ struct Error {
         TableNotFound,        // no catalog entry for the requested table name
         DuplicateTable,       // a catalog entry already exists for this table name
         CatalogCorrupted,     // catalog bootstrap/open invariant violated
+        Internal,             // an unexpected internal failure (e.g. a retry limit was exceeded)
 
         // Query execution (see docs/execution/).
         TypeMismatch,           // an expression compared/combined incompatible value types
@@ -59,6 +60,7 @@ struct Error {
     static Error tableNotFound(const std::string& msg)     { return {Code::TableNotFound,      msg}; }
     static Error duplicateTable(const std::string& msg)    { return {Code::DuplicateTable,     msg}; }
     static Error catalogCorrupted(const std::string& msg)  { return {Code::CatalogCorrupted,   msg}; }
+    static Error internal(const std::string& msg)          { return {Code::Internal,           msg}; }
     static Error typeMismatch(const std::string& msg)      { return {Code::TypeMismatch,       msg}; }
     static Error columnNotFound(const std::string& msg)    { return {Code::ColumnNotFound,     msg}; }
     static Error planInvalid(const std::string& msg)       { return {Code::PlanInvalid,        msg}; }

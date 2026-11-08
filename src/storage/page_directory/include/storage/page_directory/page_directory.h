@@ -91,7 +91,7 @@ public:
     // The file_name should be a simple name like "table_42" (no directory path,
     // no extension); the directory will construct the full path internally.
     //
-    // Like allocate(), the location is RESERVED, NOT MATERIALISED.
+    // the location is RESERVED, NOT MATERIALISED.
     virtual Result<AllocatedPage> allocateInFile(const std::string& file_name) = 0;
 
     // Translates a logical page id to the file and page it lives in.

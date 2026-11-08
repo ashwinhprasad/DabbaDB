@@ -176,6 +176,8 @@ Result<RID> TableHeap::insertRow(const Row& row) {
         return Result<RID>::err(serialize_result.error());
     }
     const uint16_t record_size = static_cast<uint16_t>(serialize_result.take());
+    constexpr size_t kMaxPageAppendAttempts = 1000;
+    size_t append_attempts = 0;
 
     for (;;) {
         auto guard_result = bpm_->fetchWrite(last_page_id_);
@@ -192,6 +194,13 @@ Result<RID> TableHeap::insertRow(const Row& row) {
         // Page is full. Release before appending, since appendNewDataPage()
         // needs its own write latch on this same page to link the next one.
         guard.drop();
+
+        if (++append_attempts >= kMaxPageAppendAttempts) {
+            return Result<RID>::err(
+                Error::internal("failed to insert row after too many page appends")
+            );
+        }
+
         auto append_result = appendNewDataPage();
         if (append_result.isErr()) {
             return Result<RID>::err(append_result.error());

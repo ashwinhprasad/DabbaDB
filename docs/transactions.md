@@ -30,13 +30,23 @@ Every statement runs in a transaction. The model is pessimistic and lock based, 
 | `CREATE TABLE` | X | | |
 
 - Locks are held until the transaction ends (strict two-phase locking).
-- Reads lock the rows they *examine*; there are no indexes, so a scan locks every row it
-  visits. Predicate reads take **no** range or predicate lock, so phantoms are possible.
+- A scan with a predicate (`WHERE` over a table) locks only the rows that *match* it, in S
+  (or X for `UPDATE`/`DELETE`, so there is no S to X upgrade). Rows that do not match are
+  never locked long term. Predicate reads take **no** range or predicate lock.
+- A scan never acts on a value written by another uncommitted transaction. A row on which
+  another transaction holds X (including an uncommitted delete) is waited for, then re-read
+  and the predicate is re-evaluated. See `TableHeap::scanPage`.
+- Isolation: returned rows stay locked until commit, so they are repeatable. Non-matching
+  rows are not, so another transaction may change one into a match and a re-scan can return
+  extra rows (a phantom, allowed by ANSI REPEATABLE READ). Insert phantoms were always
+  possible. Pushdown does not reduce IO; it reduces lock work and contention.
 - Requests queue first in, first out and a request never overtakes an earlier
   incompatible one. A request that already holds a lock is upgraded in place.
 - A wait ends with a `LockTimeout` after `Database::Options::lock_timeout` (default
   5 s), or at once if the transaction is rolled back or the database shuts down.
-- Never wait for a logical lock while holding a page latch.
+- Never wait for a logical lock while holding a page latch. Under a latch only
+  `tryAcquire` and the non-acquiring probes are used. Debug builds abort if a blocking
+  `acquire` runs with a latch held (`storage/common/latch_tracker.h`).
 
 ### Deadlocks
 

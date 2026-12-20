@@ -11,8 +11,10 @@
 #include <chrono>
 #include <filesystem>
 #include <future>
+#include <functional>
 #include <map>
 #include <memory>
+#include <random>
 #include <set>
 #include <string>
 #include <thread>
@@ -609,6 +611,162 @@ TEST_F(TransactionTest, NoUndoFilesOrSessionsLeakAfterManyTransactions) {
     }
     EXPECT_EQ(count("t"), 100);
     EXPECT_EQ(spillFiles(), 0u);
+}
+
+// ---- predicate pushdown: selective row locking ---------------------------------
+
+TEST_F(TransactionTest, ReadersOnlyLockTheRowsThatMatch) {
+    ok("CREATE TABLE t (id INT, v INT)");
+    ok("INSERT INTO t VALUES (1, 1), (2, 2), (3, 300)");
+    uint64_t reader = begin();
+    EXPECT_EQ(ids("SELECT id FROM t WHERE v >= 300", reader), (Ids{3}));
+    // Non-matching rows are free to change; the matching one is locked until commit.
+    EXPECT_EQ(ok("UPDATE t SET v = 7 WHERE id = 1").rows_affected, 1);
+    EXPECT_EQ(fails("UPDATE t SET v = 7 WHERE id = 3").code, "LockTimeout");
+    ok("COMMIT", reader);
+    EXPECT_EQ(ok("UPDATE t SET v = 7 WHERE id = 3").rows_affected, 1);
+}
+
+TEST_F(TransactionTest, AScanDoesNotActOnAnUncommittedValueThatTurnsARowNonMatching) {
+    ok("CREATE TABLE t (id INT, v INT)");
+    ok("INSERT INTO t VALUES (1, 1), (2, 500)");
+    uint64_t writer = begin();
+    ok("UPDATE t SET v = 0 WHERE id = 2", writer);
+    EXPECT_EQ(fails("SELECT id FROM t WHERE v >= 300").code, "LockTimeout");
+    ok("ROLLBACK", writer);
+    EXPECT_EQ(ids("SELECT id FROM t WHERE v >= 300"), (Ids{2}));
+}
+
+TEST_F(TransactionTest, AScanDoesNotActOnAnUncommittedValueThatTurnsARowMatching) {
+    ok("CREATE TABLE t (id INT, v INT)");
+    ok("INSERT INTO t VALUES (1, 1), (2, 500)");
+    uint64_t writer = begin();
+    ok("UPDATE t SET v = 900 WHERE id = 1", writer);
+    EXPECT_EQ(fails("SELECT id FROM t WHERE v >= 300").code, "LockTimeout");
+    ok("COMMIT", writer);
+    EXPECT_EQ(ids("SELECT id FROM t WHERE v >= 300"), (Ids{1, 2}));
+}
+
+TEST_F(TransactionTest, UpdateWithWhereWritesOnlyMatchingRowsAndHoldsThemUntilCommit) {
+    ok("CREATE TABLE t (id INT, v INT)");
+    ok("INSERT INTO t VALUES (1, 1), (2, 2), (3, 300)");
+    uint64_t updater = begin();
+    EXPECT_EQ(ok("UPDATE t SET v = v + 1 WHERE v >= 300", updater).rows_affected, 1);
+    // A scan has to wait on any row someone else holds X on: it cannot read its value.
+    EXPECT_EQ(fails("UPDATE t SET v = 9 WHERE id = 1").code, "LockTimeout");
+    ok("COMMIT", updater);
+    EXPECT_EQ(ids("SELECT v FROM t"), (Ids{1, 2, 301}));
+    EXPECT_EQ(ok("UPDATE t SET v = 9 WHERE id = 1").rows_affected, 1);
+}
+
+TEST_F(TransactionTest, UpdateWithWhereWaitsForAReaderOfAMatchingRowOnly) {
+    ok("CREATE TABLE t (id INT, v INT)");
+    ok("INSERT INTO t VALUES (1, 1), (2, 300)");
+    uint64_t reader = begin();
+    EXPECT_EQ(ids("SELECT id FROM t", reader), (Ids{1, 2})); // S on both rows
+    EXPECT_EQ(fails("UPDATE t SET v = 0 WHERE v >= 300").code, "LockTimeout");
+    ok("ROLLBACK", reader);
+    EXPECT_EQ(ok("UPDATE t SET v = 0 WHERE v >= 300").rows_affected, 1);
+}
+
+TEST_F(TransactionTest, DeleteWithWhereOnlyRemovesMatchingRowsAndRollsBack) {
+    ok("CREATE TABLE t (id INT, v INT)");
+    ok("INSERT INTO t VALUES (1, 1), (2, 300)");
+    uint64_t deleter = begin();
+    EXPECT_EQ(ok("DELETE FROM t WHERE v >= 300", deleter).rows_affected, 1);
+    EXPECT_EQ(ids("SELECT id FROM t", deleter), (Ids{1}));
+    ok("ROLLBACK", deleter);
+    EXPECT_EQ(ids("SELECT id FROM t"), (Ids{1, 2}));
+}
+
+// Group A rows always match when committed (their writers flip them away and always roll
+// back), group B rows never match (writers flip them to matching and roll back), group C
+// rows are updated by committing writers, so the sum over C is conserved. Scanners
+// must see all of A, none of B and a consistent total over C. LockTimeout is an allowed
+// outcome (no deadlock detection yet); a hang, a wrong result or any other error is not.
+TEST_F(TransactionTest, ConcurrentPredicateScansNeverMissOrInventRows) {
+    reopen(300ms);
+    ok("CREATE TABLE s (id INT, v INT)");
+    constexpr int A = 8, B = 8, C = 8;
+    auto insertGroup = [&](int base, int n, int v) {
+        for (int i = 0; i < n; ++i)
+            ok("INSERT INTO s VALUES (" + std::to_string(base + i) + ", " + std::to_string(v) + ")");
+    };
+    insertGroup(0, A, 1000);   // matching:      v >= 1000
+    insertGroup(100, B, 0);    // non-matching
+    insertGroup(200, C, 10);   // matching only when written to >= 1000 (never)
+
+    std::atomic<bool> stop{false};
+    std::atomic<int>  scans{0}, timeouts{0}, wrong{0}, unexpected{0};
+    std::vector<std::thread> threads;
+
+    auto flipAndRollback = [&](int base, int n, int newValue, unsigned seed) {
+        std::minstd_rand rng(seed);
+        while (!stop) {
+            auto begun = db_->execute("BEGIN");
+            if (!db::isOk(begun)) continue;
+            const uint64_t txn = std::get<db::QueryResult>(begun).transaction_id;
+            auto w = db_->execute("UPDATE s SET v = " + std::to_string(newValue) + " WHERE id = " +
+                                      std::to_string(base + int(rng() % n)), txn);
+            std::this_thread::sleep_for(std::chrono::milliseconds(rng() % 5));
+            (void)db_->execute("ROLLBACK", txn);
+        }
+    };
+    threads.emplace_back(flipAndRollback, 0, A, 0, 1u);
+    threads.emplace_back(flipAndRollback, 0, A, 0, 2u);
+    threads.emplace_back(flipAndRollback, 100, B, 5000, 3u);
+    threads.emplace_back(flipAndRollback, 100, B, 5000, 4u);
+    threads.emplace_back([&] { // conserving transfers inside C, committed
+        std::minstd_rand rng(5);
+        while (!stop) {
+            const int from = 200 + int(rng() % C), to = 200 + int(rng() % C);
+            if (from == to) continue;
+            auto begun = db_->execute("BEGIN");
+            if (!db::isOk(begun)) continue;
+            const uint64_t txn = std::get<db::QueryResult>(begun).transaction_id;
+            bool good = db::isOk(db_->execute("UPDATE s SET v = v - 1 WHERE id = " + std::to_string(from), txn)) &&
+                        db::isOk(db_->execute("UPDATE s SET v = v + 1 WHERE id = " + std::to_string(to), txn));
+            (void)db_->execute(good ? "COMMIT" : "ROLLBACK", txn);
+        }
+    });
+    for (int s = 0; s < 3; ++s) {
+        threads.emplace_back([&] {
+            while (!stop) {
+                auto record = [&](const db::QueryOutcome& outcome, const std::function<bool(const db::QueryResult&)>& check) {
+                    ++scans;
+                    if (db::isOk(outcome)) {
+                        if (!check(std::get<db::QueryResult>(outcome))) ++wrong;
+                    } else if (std::get<db::QueryError>(outcome).code == "LockTimeout") {
+                        ++timeouts;
+                    } else {
+                        ++unexpected;
+                    }
+                };
+                record(db_->execute("SELECT id FROM s WHERE v >= 1000"), [&](const db::QueryResult& r) {
+                    std::set<int32_t> seen;
+                    for (const auto& row : r.rows) seen.insert(std::get<int32_t>(row.get(0)));
+                    return int(r.rows.size()) == A && int(seen.size()) == A && *seen.begin() == 0 && *seen.rbegin() == A - 1;
+                });
+                record(db_->execute("SELECT id FROM s WHERE v >= 4000"), [&](const db::QueryResult& r) { return r.rows.empty(); });
+                record(db_->execute("SELECT SUM(v) FROM s WHERE id >= 200"), [&](const db::QueryResult& r) {
+                    return std::get<int64_t>(r.rows.at(0).get(0)) == C * 10;
+                });
+            }
+        });
+    }
+
+    std::this_thread::sleep_for(std::chrono::seconds(3));
+    stop = true;
+    for (auto& th : threads) th.join();
+
+    EXPECT_GT(scans.load(), 0);
+    EXPECT_EQ(wrong.load(), 0) << "a scan missed a committed row, returned an uncommitted one, or saw a torn total";
+    EXPECT_EQ(unexpected.load(), 0);
+    // No leaked locks: a whole-table write goes straight through, and every row is back to
+    // its committed state for A and B.
+    EXPECT_EQ(ok("UPDATE s SET v = v").rows_affected, A + B + C);
+    EXPECT_EQ(ids("SELECT id FROM s WHERE v >= 1000").size(), size_t(A));
+    EXPECT_EQ(ids("SELECT id FROM s WHERE v >= 4000").size(), 0u);
 }
 
 } // namespace

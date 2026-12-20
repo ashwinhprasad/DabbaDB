@@ -28,6 +28,7 @@ class Repl {
 public:
     // `out` gets results, `err` gets errors. None of them are owned.
     Repl(Client& client, LineSource& source, std::ostream& out, std::ostream& err);
+    ~Repl();
 
     // Reads until end of input or \q. Returns the process exit status: 0 normally. When
     // input is not a terminal (a piped script) it stops at the first failing statement
@@ -49,6 +50,7 @@ private:
     LineSource&   source_;
     std::ostream& out_;
     std::ostream& err_;
+    uint64_t transaction_id_ = 0;
 };
 
 } // namespace client

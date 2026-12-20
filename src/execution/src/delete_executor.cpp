@@ -16,6 +16,10 @@ DeleteExecutor::DeleteExecutor(ExecutionContext* context, const DeletePlanNode* 
     : AbstractExecutor(context), plan_(plan), child_(std::move(child)) {}
 
 Result<void> DeleteExecutor::init() {
+    if (auto* txn = context()->transaction()) {
+        auto locked = txn->lock(transaction::Resource::tableLock(plan_->table().table_id), transaction::LockMode::IX);
+        if (locked.isErr()) return locked;
+    }
     auto heap_result = context()->tableHeap(plan_->table());
     if (heap_result.isErr()) {
         return Result<void>::err(heap_result.error());
@@ -57,7 +61,7 @@ Result<bool> DeleteExecutor::next(Tuple* out) {
 
     int64_t deleted = 0;
     for (const RID& rid : pending_) {
-        auto delete_result = heap_->deleteRow(rid);
+        auto delete_result = heap_->deleteRow(rid, context()->transaction());
         if (delete_result.isErr()) {
             return Result<bool>::err(delete_result.error());
         }

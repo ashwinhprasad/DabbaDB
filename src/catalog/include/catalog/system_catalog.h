@@ -66,7 +66,8 @@ public:
     storage::Result<void> registerTable(const std::string&           table_name,
                                          const std::string&           file_name,
                                          storage::LogicalPageId        table_id,
-                                         const access_method::Schema& schema);
+                                         const access_method::Schema& schema,
+                                         transaction::Transaction* txn = nullptr);
 
     // The catalog's own two tables (dabbadb_tables, dabbadb_columns) described like any other
     // table. They are never registered in dabbadb_tables, so listTables() does not return
@@ -74,11 +75,11 @@ public:
     static std::vector<TableInfo> systemTables();
 
     // Every registered table's name, in catalog scan order.
-    storage::Result<std::vector<std::string>> listTables();
+    storage::Result<std::vector<std::string>> listTables(transaction::Transaction* txn = nullptr);
 
     // Full metadata for one table. Fails with TableNotFound if table_name
     // isn't registered.
-    storage::Result<TableInfo> getTableInfo(const std::string& table_name);
+    storage::Result<TableInfo> getTableInfo(const std::string& table_name, transaction::Transaction* txn = nullptr);
 
 private:
     SystemCatalog(access_method::TableHeap dabbadb_tables, access_method::TableHeap dabbadb_columns);

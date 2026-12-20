@@ -33,16 +33,20 @@ public:
     // Always 200: "not connected" is an answer, not a failure of this endpoint.
     Response health();
 
-    // POST /api/execute   {"sql": "..."}
+    // POST /api/execute   {"sql": "...", "transaction_id": "123"}
+    // "transaction_id" is optional and a decimal string (64-bit ids do not fit a JSON
+    // number in JavaScript). Without it each statement is its own transaction. The answer
+    // carries the id still open after the last statement, "0" when none is.
     // Runs the statements in `sql` in order and stops at the first one that fails, like
     // `dabbadb connect -c`. Answers
     //   {"outcomes": [{"sql": "...", "result": {...}} | {"sql": "...", "error": {...}}]}
     // See json_codec.h for the shape of result and error.
     Response execute(const std::string& request_body);
 
-    // GET /api/catalog
+    // GET /api/catalog[?transaction_id=123]
     //   {"tables": [table...], "system_tables": [table...]}
-    Response catalog();
+    // With a transaction id the listing is read inside that transaction.
+    Response catalog(const std::string& transaction_id = "");
 
 private:
     client::Client& client_;

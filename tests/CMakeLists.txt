@@ -6,7 +6,7 @@ include(GoogleTest)   # provides gtest_discover_tests; enable_testing() lives in
 # libraries and GoogleTest, and registers its cases individually with CTest.
 function(add_gtest target)
     add_executable(${target} ${ARGN})
-    target_link_libraries(${target} PRIVATE storage access_method catalog execution parser planner database GTest::gtest GTest::gtest_main)
+    target_link_libraries(${target} PRIVATE storage transaction access_method catalog execution parser planner database GTest::gtest GTest::gtest_main)
     # So that test sources can include helpers like "fake_page_directory.h".
     target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/storage)
     gtest_discover_tests(${target})
@@ -39,6 +39,9 @@ add_gtest(planner_physical_test     planner/physical_planner_test.cpp)
 add_gtest(planner_end_to_end_test   planner/end_to_end_test.cpp)
 
 add_gtest(database_test             database/database_test.cpp)
+add_gtest(lock_manager_test         transaction/lock_manager_test.cpp)
+add_gtest(undo_log_test             transaction/undo_log_test.cpp)
+add_gtest(transaction_test          transaction/transaction_test.cpp)
 
 if(DABBADB_BUILD_SERVER)
     add_gtest(client_render_test        client/render_test.cpp)

@@ -212,6 +212,73 @@ TEST_F(ServerClientTest, TwoClientsShareOneDatabase) {
     EXPECT_EQ(ok("SELECT id FROM t").rows[0][0], "42");
 }
 
+TEST_F(ServerClientTest, ExplicitTransactionsCarryTheirIdOverTheWire) {
+    ok("CREATE TABLE t (id INT)");
+    auto begun = ok("BEGIN TRANSACTION");
+    ASSERT_NE(begun.transaction_id, 0u);
+    EXPECT_EQ(begun.transaction_state, "active");
+    const uint64_t txn = begun.transaction_id;
+
+    auto inserted = client_->execute("INSERT INTO t VALUES (1)", txn);
+    ASSERT_TRUE(inserted.isOk()) << inserted.error();
+    EXPECT_EQ(std::get<client::ResultSet>(inserted.value()).transaction_id, txn);
+
+    // A second client, with no transaction, is blocked by the uncommitted row.
+    auto second = client::Client::connect("127.0.0.1", server_->port());
+    ASSERT_TRUE(second.isOk()) << second.error();
+    auto other = second.take();
+
+    auto committed = client_->execute("END TRANSACTION", txn);
+    ASSERT_TRUE(committed.isOk()) << committed.error();
+    EXPECT_EQ(std::get<client::ResultSet>(committed.value()).transaction_state, "committed");
+
+    auto seen = other->execute("SELECT id FROM t");
+    ASSERT_TRUE(seen.isOk());
+    EXPECT_EQ(std::get<client::ResultSet>(seen.value()).rows.size(), 1u);
+}
+
+TEST_F(ServerClientTest, AnyClientCanUseATransactionIdAndRollbackWorks) {
+    ok("CREATE TABLE t (id INT)");
+    const uint64_t txn = ok("BEGIN").transaction_id;
+    ASSERT_TRUE(client_->execute("INSERT INTO t VALUES (1)", txn).isOk());
+
+    auto second = client::Client::connect("127.0.0.1", server_->port());
+    ASSERT_TRUE(second.isOk());
+    auto rolled = second.value()->execute("ROLLBACK", txn); // the id, not the connection, names the session
+    ASSERT_TRUE(rolled.isOk()) << rolled.error();
+    EXPECT_EQ(std::get<client::ResultSet>(rolled.value()).transaction_state, "aborted");
+    EXPECT_TRUE(ok("SELECT * FROM t").rows.empty());
+}
+
+TEST_F(ServerClientTest, UnknownTransactionIdsAndFailuresComeBackAsStatementErrors) {
+    auto unknown = client_->execute("SELECT 1", 424242);
+    ASSERT_TRUE(unknown.isOk()) << unknown.error();
+    const auto* error = std::get_if<client::StatementError>(&unknown.value());
+    ASSERT_NE(error, nullptr);
+    EXPECT_EQ(error->code, "InvalidTransaction");
+
+    ok("CREATE TABLE t (id INT)");
+    const uint64_t txn = ok("BEGIN").transaction_id;
+    auto failed = client_->execute("SELECT * FROM missing", txn);
+    ASSERT_TRUE(failed.isOk());
+    const auto* failure = std::get_if<client::StatementError>(&failed.value());
+    ASSERT_NE(failure, nullptr);
+    EXPECT_EQ(failure->transaction_id, txn);
+    EXPECT_EQ(failure->transaction_state, "aborted");
+}
+
+TEST_F(ServerClientTest, ListTablesInsideATransactionSeesItsCreateTable) {
+    const uint64_t txn = ok("BEGIN").transaction_id;
+    ASSERT_TRUE(client_->execute("CREATE TABLE t (id INT)", txn).isOk());
+    auto inside = client_->listTables(txn);
+    ASSERT_TRUE(inside.isOk()) << inside.error();
+    EXPECT_EQ(inside.value().size(), 1u);
+    ASSERT_TRUE(client_->execute("ROLLBACK", txn).isOk());
+    auto after = client_->listTables();
+    ASSERT_TRUE(after.isOk());
+    EXPECT_TRUE(after.value().empty());
+}
+
 TEST_F(ServerClientTest, AfterShutdownCallsFailAsTransportErrors) {
     server_->shutdown();
     server_->wait();
@@ -289,6 +356,34 @@ TEST_F(ReplTest, ScriptStopsAtTheFirstFailureWithStatusOne) {
     auto tables = client_->listTables();
     ASSERT_TRUE(tables.isOk());
     EXPECT_TRUE(tables.value().empty());
+}
+
+TEST_F(ReplTest, TransactionSpansStatementsAndCommits) {
+    auto result = run({"CREATE TABLE t (id INT);", "BEGIN TRANSACTION;", "INSERT INTO t VALUES (1);",
+                       "INSERT INTO t VALUES (2);", "END TRANSACTION;", "SELECT * FROM t;"});
+    EXPECT_EQ(result.status, 0) << result.err;
+    EXPECT_NE(result.out.find("(2 rows)"), std::string::npos) << result.out;
+}
+
+TEST_F(ReplTest, RollbackDiscardsTheTransaction) {
+    auto result = run({"CREATE TABLE t (id INT);", "BEGIN;", "INSERT INTO t VALUES (1);", "ROLLBACK;",
+                       "SELECT * FROM t;"});
+    EXPECT_EQ(result.status, 0) << result.err;
+    EXPECT_NE(result.out.find("(0 rows)"), std::string::npos) << result.out;
+}
+
+TEST_F(ReplTest, ALeftOpenTransactionIsRolledBackWhenTheReplEnds) {
+    ok("CREATE TABLE t (id INT)");
+    auto result = run({"BEGIN;", "INSERT INTO t VALUES (1);"});
+    EXPECT_EQ(result.status, 0) << result.err;
+    EXPECT_TRUE(ok("SELECT * FROM t").rows.empty()); // would block or show the row otherwise
+}
+
+TEST_F(ReplTest, AFailedStatementEndsTheTransactionAndLaterStatementsAutocommit) {
+    ok("CREATE TABLE t (id INT)");
+    auto result = run({"BEGIN;", "INSERT INTO t VALUES (1);", "SELECT * FROM nope;"});
+    EXPECT_EQ(result.status, 1);
+    EXPECT_TRUE(ok("SELECT * FROM t").rows.empty());
 }
 
 TEST_F(ReplTest, LastStatementMayOmitTheSemicolon) {

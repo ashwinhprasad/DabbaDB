@@ -25,12 +25,14 @@ public:
 // which is why the Binder caches the result per table for the life of one statement.
 class SystemCatalogReader final : public CatalogReader {
 public:
-    explicit SystemCatalogReader(catalog::SystemCatalog& catalog) : catalog_(&catalog) {}
+    explicit SystemCatalogReader(catalog::SystemCatalog& catalog, transaction::Transaction* txn = nullptr)
+        : catalog_(&catalog), transaction_(txn) {}
 
     storage::Result<catalog::TableInfo> getTableInfo(const std::string& table_name) override;
 
 private:
     catalog::SystemCatalog* catalog_;
+    transaction::Transaction* transaction_;
 };
 
 } // namespace planner

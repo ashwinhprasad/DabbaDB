@@ -130,6 +130,7 @@ function renderQuery(root, params) {
   let outcomes = [];
   let active = 0;
   let running = false;
+  let transactionId = '0'; // the open transaction of this page, '0' when there is none
   let failure = null; // a request-level problem: {message}
   let tables = [];
   let history = store(HISTORY_KEY) || [];
@@ -199,7 +200,7 @@ function renderQuery(root, params) {
 
   async function loadTables() {
     try {
-      const { status, body } = await api('/api/catalog');
+      const { status, body } = await api('/api/catalog' + (transactionId !== '0' ? '?transaction_id=' + transactionId : ''));
       if (status === 200) { tables = body.tables; drawTables(); }
     } catch (e) { /* the status pill already says so */ }
   }
@@ -220,15 +221,16 @@ function renderQuery(root, params) {
     failure = null;
     try {
       const { status, body } = await api('/api/execute', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sql }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sql, transaction_id: transactionId }),
       });
       outcomes = (body && body.outcomes) || [];
+      if (body && typeof body.transaction_id === 'string') transactionId = body.transaction_id;
       if (body && body.error && !outcomes.some((o) => o.error)) failure = body.error;
       active = Math.max(0, outcomes.length - 1);
       const failed = status !== 200 || outcomes.some((o) => o.error);
       remember(sql, !failed);
-      if (outcomes.some((o) => o.result && /TABLE$/.test(o.result.command_tag))) loadTables();
-      runInfo.textContent = 'Round trip ' + formatDuration(performance.now() - started);
+      if (outcomes.some((o) => o.result && /TABLE$|^(COMMIT|ROLLBACK)$/.test(o.result.command_tag))) loadTables();
+      runInfo.textContent = (transactionId !== '0' ? 'Transaction ' + transactionId + ' open · ' : '') + 'Round trip ' + formatDuration(performance.now() - started);
     } catch (e) {
       outcomes = [];
       failure = { stage: 'transport', code: 'Unreachable', message: e.message };

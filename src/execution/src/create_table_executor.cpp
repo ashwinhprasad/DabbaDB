@@ -30,7 +30,11 @@ Result<bool> CreateTableExecutor::next(Tuple* out) {
         return Result<bool>::ok(false);
     }
 
-    auto existing = context()->catalog().getTableInfo(plan_->tableName());
+    if (auto* txn = context()->transaction()) {
+        auto locked = txn->lock(transaction::Resource::catalog(), transaction::LockMode::X);
+        if (locked.isErr()) return Result<bool>::err(locked.error());
+    }
+    auto existing = context()->catalog().getTableInfo(plan_->tableName(), context()->transaction());
     if (existing.isOk()) {
         return Result<bool>::err(
             Error::duplicateTable("Table '" + plan_->tableName() + "' already exists"));
@@ -45,9 +49,13 @@ Result<bool> CreateTableExecutor::next(Tuple* out) {
         return Result<bool>::err(heap_result.error());
     }
     TableHeap heap = heap_result.take();
+    if (auto* txn = context()->transaction()) {
+        auto locked = txn->lock(transaction::Resource::tableLock(heap.tableId()), transaction::LockMode::X);
+        if (locked.isErr()) return Result<bool>::err(locked.error());
+    }
 
     auto register_result = context()->catalog().registerTable(
-        plan_->tableName(), plan_->fileName(), heap.tableId(), plan_->tableSchema());
+        plan_->tableName(), plan_->fileName(), heap.tableId(), plan_->tableSchema(), context()->transaction());
     if (register_result.isErr()) {
         return Result<bool>::err(register_result.error());
     }

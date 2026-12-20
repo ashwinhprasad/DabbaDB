@@ -17,6 +17,10 @@ UpdateExecutor::UpdateExecutor(ExecutionContext* context, const UpdatePlanNode* 
     : AbstractExecutor(context), plan_(plan), child_(std::move(child)) {}
 
 Result<void> UpdateExecutor::init() {
+    if (auto* txn = context()->transaction()) {
+        auto locked = txn->lock(transaction::Resource::tableLock(plan_->table().table_id), transaction::LockMode::IX);
+        if (locked.isErr()) return locked;
+    }
     auto heap_result = context()->tableHeap(plan_->table());
     if (heap_result.isErr()) {
         return Result<void>::err(heap_result.error());
@@ -82,7 +86,7 @@ Result<bool> UpdateExecutor::next(Tuple* out) {
             values[clause.column_index] = coerced.take();
         }
 
-        auto update_result = heap_->updateRow(old.rid, Row(std::move(values)));
+        auto update_result = heap_->updateRow(old.rid, Row(std::move(values)), context()->transaction());
         if (update_result.isErr()) {
             return Result<bool>::err(update_result.error());
         }

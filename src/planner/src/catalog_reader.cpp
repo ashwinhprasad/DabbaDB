@@ -4,7 +4,7 @@
 namespace planner {
 
 storage::Result<catalog::TableInfo> SystemCatalogReader::getTableInfo(const std::string& table_name) {
-    return catalog_->getTableInfo(table_name);
+    return catalog_->getTableInfo(table_name, transaction_);
 }
 
 } // namespace planner

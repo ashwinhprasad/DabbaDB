@@ -8,6 +8,9 @@
 #include "storage/common/result.h"
 #include "storage/disk/disk_manager.h"
 #include "storage/page_directory/array_page_directory.h"
+#include "transaction/transaction_manager.h"
+#include "transaction/deadlock_detector.h"
+#include "parser/ast.h"
 
 #include <cstddef>
 #include <filesystem>
@@ -25,10 +28,8 @@ namespace db {
 // It owns the disk manager, page directory, buffer pool, catalog and execution context,
 // so they are torn down in the right order.
 //
-// THREAD SAFETY: every public method takes an internal lock, so statements from any
-// number of threads run strictly one at a time. That is a requirement, not a
-// convenience: only one ExecutionContext may exist per database and it is not
-// thread-safe (see execution_context.h), and there are no transactions yet.
+// THREAD SAFETY: transactions execute concurrently. Each transaction serializes
+// its own statements; logical locks protect rows and catalog metadata.
 class Database {
 public:
     struct Options {
@@ -37,6 +38,8 @@ public:
 
         // A SELECT with more rows than this is cut off; QueryResult::truncated says so.
         std::size_t max_result_rows = 5000;
+        std::chrono::milliseconds lock_timeout{5000};
+        std::size_t undo_memory_threshold = 8 * 1024 * 1024;
     };
 
     // Reopens the database in options.data_dir, or bootstraps a fresh one if the
@@ -52,10 +55,12 @@ public:
 
     // Runs exactly one statement. Never throws: a failure of any kind comes back as a
     // QueryError. Data-changing statements are flushed to disk before this returns.
-    QueryOutcome execute(std::string_view sql);
+    QueryOutcome execute(std::string_view sql, transaction::TransactionId transaction_id = 0);
 
     // Every table with its columns, in catalog order.
-    storage::Result<std::vector<catalog::TableInfo>> describeTables();
+    storage::Result<std::vector<catalog::TableInfo>> describeTables(transaction::TransactionId transaction_id = 0);
+    // Stops admission, interrupts lock waits, then rolls back all live sessions.
+    void shutdownTransactions();
 
     const Options& options() const { return options_; }
 
@@ -63,10 +68,12 @@ private:
     explicit Database(Options options) : options_(std::move(options)) {}
 
     storage::Result<void> openFiles();
-    QueryOutcome          run(std::string_view sql);
+    QueryOutcome          run(const parser::Statement& statement, transaction::Transaction& txn);
+    storage::Result<void> rollback(transaction::Transaction& txn);
 
     Options    options_;
     std::mutex mutex_;
+    bool shutting_down_ = false;
 
     // Held for the life of the Database: a second process opening the same data_dir
     // would corrupt it, so open() refuses if the lock is taken. -1 when not held.
@@ -78,7 +85,10 @@ private:
     std::unique_ptr<storage::ArrayPageDirectory> directory_;
     std::unique_ptr<storage::BufferPoolManager>  bpm_;
     std::unique_ptr<catalog::SystemCatalog>      catalog_;
-    std::unique_ptr<execution::ExecutionContext> context_;
+    std::shared_ptr<execution::HeapCache> heaps_ = std::make_shared<execution::HeapCache>();
+    transaction::LockManager locks_;
+    std::unique_ptr<transaction::TransactionManager> transactions_;
+    std::unique_ptr<transaction::DeadlockDetector> deadlocks_;
 };
 
 } // namespace db

@@ -125,6 +125,79 @@ TEST_F(WebApiTest, ParseErrorsCarryAPosition) {
     EXPECT_FALSE(error["message"].get<std::string>().empty());
 }
 
+TEST_F(WebApiTest, TransactionIdsAreDecimalStringsThatCarryAcrossRequests) {
+    execute("CREATE TABLE t (id INT)");
+
+    json begun = execute("BEGIN TRANSACTION");
+    const std::string txn = begun["transaction_id"].get<std::string>();
+    EXPECT_NE(txn, "0");
+    EXPECT_EQ(begun["outcomes"][0]["result"]["transaction_state"], "active");
+    EXPECT_EQ(begun["outcomes"][0]["result"]["transaction_id"], txn);
+
+    auto with_txn = [&](const std::string& sql) {
+        auto response = api_->execute(json{{"sql", sql}, {"transaction_id", txn}}.dump());
+        EXPECT_EQ(response.status, 200) << response.body;
+        return json::parse(response.body);
+    };
+    json inserted = with_txn("INSERT INTO t VALUES (1)");
+    EXPECT_EQ(inserted["transaction_id"], txn); // still open
+
+    json rolled = with_txn("ROLLBACK");
+    EXPECT_EQ(rolled["transaction_id"], "0");
+    EXPECT_EQ(rolled["outcomes"][0]["result"]["transaction_state"], "aborted");
+    EXPECT_EQ(execute("SELECT * FROM t")["outcomes"][0]["result"]["total_rows"], 0);
+}
+
+TEST_F(WebApiTest, AutocommitRequestsReportNoOpenTransaction) {
+    json out = execute("CREATE TABLE t (id INT)");
+    EXPECT_EQ(out["transaction_id"], "0");
+    EXPECT_EQ(out["outcomes"][0]["result"]["transaction_state"], "committed");
+}
+
+TEST_F(WebApiTest, ABeginInsideAScriptStaysOpenForTheNextRequest) {
+    execute("CREATE TABLE t (id INT)");
+    json out = execute("BEGIN; INSERT INTO t VALUES (1); INSERT INTO t VALUES (2);");
+    const std::string txn = out["transaction_id"].get<std::string>();
+    EXPECT_NE(txn, "0");
+    json done = json::parse(api_->execute(json{{"sql", "COMMIT"}, {"transaction_id", txn}}.dump()).body);
+    EXPECT_EQ(done["transaction_id"], "0");
+    EXPECT_EQ(execute("SELECT * FROM t")["outcomes"][0]["result"]["total_rows"], 2);
+}
+
+TEST_F(WebApiTest, AFailureInsideATransactionClosesItAndReportsZero) {
+    execute("CREATE TABLE t (id INT)");
+    json out = execute("BEGIN; INSERT INTO t VALUES (1); SELECT * FROM nope; INSERT INTO t VALUES (2);");
+    ASSERT_EQ(out["outcomes"].size(), 3u);
+    EXPECT_EQ(out["outcomes"][2]["error"]["transaction_state"], "aborted");
+    EXPECT_EQ(out["transaction_id"], "0");
+    EXPECT_EQ(execute("SELECT * FROM t")["outcomes"][0]["result"]["total_rows"], 0);
+}
+
+TEST_F(WebApiTest, BadTransactionIdsInTheRequestAreRejected) {
+    EXPECT_EQ(api_->execute(R"({"sql": "SELECT 1", "transaction_id": 5})").status, 400);      // must be a string
+    EXPECT_EQ(api_->execute(R"({"sql": "SELECT 1", "transaction_id": "abc"})").status, 400);
+    EXPECT_EQ(api_->execute(R"({"sql": "SELECT 1", "transaction_id": "5x"})").status, 400);
+    EXPECT_EQ(api_->catalog("abc").status, 400);
+    // A well-formed id that names nothing is a statement error, not a bad request.
+    json out = json::parse(api_->execute(R"({"sql": "SELECT 1", "transaction_id": "99999999"})").body);
+    EXPECT_EQ(out["outcomes"][0]["error"]["code"], "InvalidTransaction");
+}
+
+TEST_F(WebApiTest, LargeTransactionIdsKeepAllTheirDigits) {
+    json out = json::parse(api_->execute(R"({"sql": "SELECT 1", "transaction_id": "18446744073709551615"})").body);
+    EXPECT_EQ(out["outcomes"][0]["error"]["transaction_id"], "18446744073709551615");
+}
+
+TEST_F(WebApiTest, CatalogInsideATransactionSeesItsUncommittedCreateTable) {
+    const std::string txn = execute("BEGIN")["transaction_id"].get<std::string>();
+    api_->execute(json{{"sql", "CREATE TABLE inside (id INT)"}, {"transaction_id", txn}}.dump());
+    json inside = json::parse(api_->catalog(txn).body);
+    ASSERT_EQ(inside["tables"].size(), 1u);
+    EXPECT_EQ(inside["tables"][0]["name"], "inside");
+    api_->execute(json{{"sql", "ROLLBACK"}, {"transaction_id", txn}}.dump());
+    EXPECT_EQ(json::parse(api_->catalog().body)["tables"].size(), 0u);
+}
+
 TEST_F(WebApiTest, MalformedRequestsAreRejected) {
     EXPECT_EQ(api_->execute("not json").status, 400);
     EXPECT_EQ(api_->execute("[]").status, 400);

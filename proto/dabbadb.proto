@@ -25,6 +25,7 @@ message PingResponse {
 
 message ExecuteRequest {
   string sql = 1;
+  uint64 transaction_id = 2; // 0 = autocommit (or BEGIN a new transaction)
 }
 
 message ExecuteResponse {
@@ -86,6 +87,8 @@ message ResultSet {
   // Set when the statement ran but something around it went wrong, e.g. the flush to
   // disk failed afterwards.
   string warning = 8;
+  uint64 transaction_id = 9;
+  string transaction_state = 10;
 }
 
 enum Stage {
@@ -106,9 +109,11 @@ message Error {
   bool   has_position = 4;
   uint32 line         = 5;
   uint32 column       = 6;
+  uint64 transaction_id = 7;
+  string transaction_state = 8;
 }
 
-message ListTablesRequest {}
+message ListTablesRequest { uint64 transaction_id = 1; }
 
 message TableDescription {
   string          name    = 1;

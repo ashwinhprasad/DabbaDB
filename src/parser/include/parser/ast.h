@@ -224,8 +224,14 @@ struct DropTableStatement {
     bool        if_exists = false;
 };
 
+struct TransactionStatement {
+    enum class Action { Begin, Commit, Rollback };
+    Action action;
+};
+
 using Statement = std::variant<SelectStatement, InsertStatement, UpdateStatement,
-                               DeleteStatement, CreateTableStatement, DropTableStatement>;
+                               DeleteStatement, CreateTableStatement, DropTableStatement,
+                               TransactionStatement>;
 
 // ---------------------------------------------------------------------------
 // Debug rendering

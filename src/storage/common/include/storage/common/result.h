@@ -36,6 +36,8 @@ struct Error {
         ColumnNotFound,         // no column with the requested name in this schema
         PlanInvalid,            // a malformed plan tree: null child, wrong arity, bad arg counts
         ExecutorNotInitialized, // next() called before init()
+        LockTimeout,
+        TransactionAborted,
     };
 
     Code        code;
@@ -65,6 +67,8 @@ struct Error {
     static Error columnNotFound(const std::string& msg)    { return {Code::ColumnNotFound,     msg}; }
     static Error planInvalid(const std::string& msg)       { return {Code::PlanInvalid,        msg}; }
     static Error executorNotInitialized(const std::string& msg){ return {Code::ExecutorNotInitialized, msg}; }
+    static Error lockTimeout(const std::string& msg) { return {Code::LockTimeout, msg}; }
+    static Error transactionAborted(const std::string& msg) { return {Code::TransactionAborted, msg}; }
 };
 
 template <typename T>

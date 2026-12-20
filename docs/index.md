@@ -14,6 +14,7 @@ documentation.
 - [Debugging](DEBUGGING.md) — GDB via VSCode and `DLOG` debug logging
 - [Server and client](server-and-client.md) — `dabbadb serve` / `dabbadb connect` / `dabbadb-web`:
   the gRPC server, the SQL prompt and the web UI (query page, catalog page)
+- [Transactions](transactions.md) — sessions, locking, rollback and the deadlock-detector skeleton
 - [Playground](playground.md) — optional web UI for building and running query plans
 
 ### Architecture

@@ -256,3 +256,34 @@ TEST(ParserDropTest, CascadeIsNotSupported) {
 }
 
 } // namespace
+
+// ---- transaction control ----------------------------------------------------
+
+namespace {
+
+TEST(ParserTransactionTest, BeginCommitEndRollbackInEveryForm) {
+    EXPECT_EQ(sexp("BEGIN"), "(begin)");
+    EXPECT_EQ(sexp("BEGIN TRANSACTION"), "(begin)");
+    EXPECT_EQ(sexp("begin transaction;"), "(begin)");
+    EXPECT_EQ(sexp("COMMIT"), "(commit)");
+    EXPECT_EQ(sexp("COMMIT TRANSACTION"), "(commit)");
+    EXPECT_EQ(sexp("END"), "(commit)");
+    EXPECT_EQ(sexp("END TRANSACTION"), "(commit)");
+    EXPECT_EQ(sexp("ROLLBACK"), "(rollback)");
+    EXPECT_EQ(sexp("rollback transaction"), "(rollback)");
+}
+
+TEST(ParserTransactionTest, ProducesTheTransactionStatementNode) {
+    auto result = parse("END TRANSACTION");
+    const auto* statement = as<TransactionStatement>(result);
+    ASSERT_NE(statement, nullptr);
+    EXPECT_EQ(statement->action, TransactionStatement::Action::Commit);
+}
+
+TEST(ParserTransactionTest, TrailingTokensAreRejected) {
+    EXPECT_NE(errorOf("BEGIN TRANSACTION foo"), "OK");
+    EXPECT_NE(errorOf("COMMIT WORK NOW"), "OK");
+    EXPECT_NE(errorOf("ROLLBACK TO x"), "OK");
+}
+
+} // namespace

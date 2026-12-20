@@ -39,6 +39,10 @@ std::string lower(std::string text) {
 Repl::Repl(Client& client, LineSource& source, std::ostream& out, std::ostream& err)
     : client_(client), source_(source), out_(out), err_(err) {}
 
+Repl::~Repl() {
+    if (transaction_id_) (void)client_.execute("ROLLBACK", transaction_id_);
+}
+
 int Repl::run() {
     const bool interactive = source_.interactive();
     if (interactive) {
@@ -110,12 +114,16 @@ int Repl::runScript(const std::string& sql) {
 }
 
 Repl::Step Repl::runStatement(const std::string& statement) {
-    auto reply = client_.execute(statement);
+    auto reply = client_.execute(statement, transaction_id_);
     if (!reply.isOk()) {
         err_ << "Error: " << reply.error() << "\n";
         return Step::Failed;
     }
     ExecuteOutcome outcome = reply.take();
+    std::visit([&](const auto& value) {
+        transaction_id_ = value.transaction_state == "active" || value.transaction_state == "aborting"
+                            ? value.transaction_id : 0;
+    }, outcome);
     if (const auto* result = std::get_if<ResultSet>(&outcome)) {
         out_ << renderResult(*result);
         return Step::Ok;
@@ -140,7 +148,7 @@ Repl::Step Repl::runCommand(const std::string& line) {
         return Step::Ok;
     }
     if (command == "\\dt") {
-        auto tables = client_.listTables();
+        auto tables = client_.listTables(transaction_id_);
         if (!tables.isOk()) {
             err_ << "Error: " << tables.error() << "\n";
             return Step::Failed;
@@ -153,7 +161,7 @@ Repl::Step Repl::runCommand(const std::string& line) {
             err_ << "Usage: \\d TABLE\n";
             return Step::Failed;
         }
-        auto tables = client_.listTables();
+        auto tables = client_.listTables(transaction_id_);
         if (!tables.isOk()) {
             err_ << "Error: " << tables.error() << "\n";
             return Step::Failed;
@@ -174,6 +182,7 @@ Repl::Step Repl::runCommand(const std::string& line) {
 
 void Repl::printHelp() {
     out_ << "Statements end with ';' and may span several lines.\n"
+            "BEGIN TRANSACTION starts a transaction; END TRANSACTION/COMMIT commits; ROLLBACK aborts.\n"
             "\n"
             "  \\dt        list tables\n"
             "  \\d TABLE   describe a table\n"

@@ -37,6 +37,7 @@ endif()
 
 # Modules (each is a static library)
 add_subdirectory(src/storage)
+add_subdirectory(src/transaction)
 add_subdirectory(src/access_method)
 add_subdirectory(src/catalog)
 add_subdirectory(src/execution)

@@ -667,6 +667,9 @@ public:
             PlanResult<BoundStatement> operator()(const parser::DropTableStatement& s) const {
                 return BindSession::wrap(self.bindDrop(s));
             }
+            PlanResult<BoundStatement> operator()(const parser::TransactionStatement&) const {
+                return makeError(PlanErrorKind::InvalidValue, "Transaction control is handled by Database", {});
+            }
         };
         return std::visit(Visitor{*this}, statement);
     }

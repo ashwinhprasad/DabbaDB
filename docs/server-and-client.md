@@ -136,8 +136,8 @@ strings, so a `BIGINT` is never rounded by JSON.
 | Endpoint | |
 |---|---|
 | `GET /api/health` | `{"connected", "server", "server_version"}`; always 200. |
-| `POST /api/execute` `{"sql": "..."}` | `{"outcomes": [{"sql", "result"} or {"sql", "error"}]}`. A statement that fails is an outcome with 200, and ends the run. 400 for a malformed request, 502 if the database server cannot be reached (any outcomes already done are kept in the body). |
-| `GET /api/catalog` | `{"tables": [...], "system_tables": [...]}`, each `{"table_id", "name", "file_name", "columns": [...]}`. |
+| `POST /api/execute` `{"sql": "...", "transaction_id": "..."}` | `{"outcomes": [{"sql", "result"} or {"sql", "error"}]}`. A statement that fails is an outcome with 200, and ends the run. 400 for a malformed request, 502 if the database server cannot be reached (any outcomes already done are kept in the body). `transaction_id` is optional and a decimal string; the reply carries the id still open afterwards (`"0"` for none). See [transactions](transactions.md). |
+| `GET /api/catalog[?transaction_id=...]` | `{"tables": [...], "system_tables": [...]}`, each `{"table_id", "name", "file_name", "columns": [...]}`. |
 
 The UI (`src/web/assets`, plain HTML, CSS and JavaScript with no build step) is compiled
 into the binary, so `dabbadb-web` is one file and needs nothing at run time.

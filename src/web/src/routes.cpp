@@ -22,8 +22,8 @@ void installRoutes(httplib::Server& server, Api& api) {
     server.Get("/api/health", [&api](const httplib::Request&, httplib::Response& out) {
         send(out, api.health());
     });
-    server.Get("/api/catalog", [&api](const httplib::Request&, httplib::Response& out) {
-        send(out, api.catalog());
+    server.Get("/api/catalog", [&api](const httplib::Request& request, httplib::Response& out) {
+        send(out, api.catalog(request.get_param_value("transaction_id")));
     });
     server.Post("/api/execute", [&api](const httplib::Request& request, httplib::Response& out) {
         send(out, api.execute(request.body));

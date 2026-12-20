@@ -10,8 +10,8 @@
 
 namespace client {
 
-// A connection to one `dabbadb serve`. Calls may be made from any thread; the server
-// runs statements one at a time.
+// A stateless transport to one server. Each caller supplies its transaction id;
+// sharing this client between HTTP requests never shares transaction state.
 class Client {
 public:
     // Connects and checks the server answers. Fails if nothing is listening within
@@ -35,13 +35,13 @@ public:
 
     // Runs exactly one SQL statement. It has no deadline: a long query is allowed to
     // take as long as it takes.
-    Reply<ExecuteOutcome> execute(const std::string& sql);
+    Reply<ExecuteOutcome> execute(const std::string& sql, uint64_t transaction_id = 0);
 
     // The registered tables, with their columns.
-    Reply<std::vector<TableDescription>> listTables();
+    Reply<std::vector<TableDescription>> listTables(uint64_t transaction_id = 0);
 
     // The registered tables plus the catalog's own.
-    Reply<CatalogListing> describeCatalog();
+    Reply<CatalogListing> describeCatalog(uint64_t transaction_id = 0);
 
 private:
     struct Impl;

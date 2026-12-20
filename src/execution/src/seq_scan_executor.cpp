@@ -26,7 +26,7 @@ Result<void> SeqScanExecutor::init() {
             + "' does not match the schema stored on its header page"));
     }
 
-    iterator_    = heap_->begin();
+    iterator_    = heap_->begin(context()->transaction());
     initialized_ = true;
     return Result<void>::ok();
 }

@@ -6,6 +6,7 @@
 #include "access_method/schema/row.h"
 #include "access_method/schema/schema.h"
 #include "storage/buffer_pool/buffer_pool_manager.h"
+#include "transaction/transaction.h"
 
 namespace access_method {
 
@@ -49,10 +50,10 @@ public:
 
     // Serializes `row` against schema() and appends it, allocating a new data
     // page if the current last one is full.
-    storage::Result<RID> insertRow(const Row& row);
+    storage::Result<RID> insertRow(const Row& row, transaction::Transaction* txn = nullptr);
 
     // Fails with RecordNotFound if rid does not refer to a live row.
-    storage::Result<Row> getRow(RID rid);
+    storage::Result<Row> getRow(RID rid, transaction::Transaction* txn = nullptr);
 
     // Replaces the row at `rid` with `row`, and returns the RID it now lives at.
     //
@@ -70,14 +71,17 @@ public:
     //
     // Fails with RecordNotFound if rid does not refer to a live row, or with
     // InvalidRow / RecordTooLarge if `row` does not match schema().
-    storage::Result<RID> updateRow(RID rid, const Row& row);
+    storage::Result<RID> updateRow(RID rid, const Row& row, transaction::Transaction* txn = nullptr);
 
     // Tombstones the slot; the space is reused by a future insertRow. Fails
     // with RecordNotFound if rid does not refer to a live row.
-    storage::Result<void> deleteRow(RID rid);
+    storage::Result<void> deleteRow(RID rid, transaction::Transaction* txn = nullptr);
 
     // A cursor over every live row, in page-chain order.
-    TableIterator begin() const;
+    TableIterator begin(transaction::Transaction* txn = nullptr) const;
+
+    static storage::Result<void> applyUndo(storage::BufferPoolManager& bpm,
+                                           const transaction::UndoRecord& record);
 
 private:
     TableHeap(storage::BufferPoolManager* bpm, storage::LogicalPageId header_page_id,
@@ -87,6 +91,9 @@ private:
     // Allocates a fresh data page, links it after the current last page, and
     // updates the header page and last_page_id_ to point at it.
     storage::Result<void> appendNewDataPage();
+    storage::Result<void> lockRow(transaction::Transaction* txn, RID rid, bool write);
+    storage::Result<void> recordBefore(transaction::Transaction* txn, const storage::Page& page,
+                                       RID rid, bool inserted = false);
 
     storage::BufferPoolManager* bpm_             = nullptr;
     storage::LogicalPageId      header_page_id_  = storage::INVALID_LOGICAL_PAGE_ID;
@@ -94,6 +101,8 @@ private:
     storage::LogicalPageId      first_page_id_   = storage::INVALID_LOGICAL_PAGE_ID;
     storage::LogicalPageId      last_page_id_    = storage::INVALID_LOGICAL_PAGE_ID; // cached append target
     std::string                 file_name_;       // backing file name (without path/extension)
+    // Shared by copies; the database heap cache supplies one heap per table.
+    std::shared_ptr<std::mutex> append_mutex_ = std::make_shared<std::mutex>();
 };
 
 } // namespace access_method

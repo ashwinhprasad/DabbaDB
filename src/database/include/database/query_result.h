@@ -35,6 +35,8 @@ struct QueryError {
 
     // Where in the SQL text the problem is, when the failing step knows.
     std::optional<parser::SourcePos> pos;
+    uint64_t transaction_id = 0;
+    std::string transaction_state;
 };
 
 struct QueryResult {
@@ -54,6 +56,8 @@ struct QueryResult {
 
     // The statement ran, but something around it failed (e.g. the flush to disk).
     std::string warning;
+    uint64_t transaction_id = 0;
+    std::string transaction_state;
 };
 
 using QueryOutcome = std::variant<QueryResult, QueryError>;

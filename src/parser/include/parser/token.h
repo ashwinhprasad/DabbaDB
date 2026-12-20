@@ -32,6 +32,7 @@ enum class Keyword {
     Insert, Into, Values, Update, Set, Delete,
     Create, Table, Drop, If, Not, Exists,
     Group, By, Having,
+    Begin, Transaction, Commit, End, Rollback,
     And, Or, True, False, Null,
     // Reserved, not yet supported.
     Order, Limit, Offset, Left, Right, Full, Outer, Union,

@@ -29,6 +29,8 @@ json toJson(const client::ResultSet& result) {
         {"rows_affected", result.rows_affected},
         {"elapsed_ms", result.elapsed_ms},
         {"warning", result.warning},
+        {"transaction_id", std::to_string(result.transaction_id)},
+        {"transaction_state", result.transaction_state},
     };
 }
 
@@ -37,6 +39,8 @@ json toJson(const client::StatementError& error) {
         {"stage", error.stage},
         {"code", error.code},
         {"message", error.message},
+        {"transaction_id", std::to_string(error.transaction_id)},
+        {"transaction_state", error.transaction_state},
     };
     if (error.has_position) {
         out["line"]   = error.line;

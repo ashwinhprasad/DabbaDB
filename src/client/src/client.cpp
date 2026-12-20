@@ -88,6 +88,8 @@ TableDescription decode(const pb::TableDescription& table) {
 
 StatementError decode(const pb::Error& error) {
     StatementError out;
+    out.transaction_id = error.transaction_id();
+    out.transaction_state = error.transaction_state();
     out.stage        = stageText(error.stage());
     out.code         = error.code();
     out.message      = error.message();
@@ -99,6 +101,8 @@ StatementError decode(const pb::Error& error) {
 
 ResultSet decode(const pb::ResultSet& result) {
     ResultSet out;
+    out.transaction_id = result.transaction_id();
+    out.transaction_state = result.transaction_state();
     out.command_tag = result.command_tag();
     for (const auto& column : result.columns()) {
         out.columns.push_back(decode(column));
@@ -187,13 +191,14 @@ Reply<std::string> Client::ping() {
     return Out::ok(response.version());
 }
 
-Reply<ExecuteOutcome> Client::execute(const std::string& sql) {
+Reply<ExecuteOutcome> Client::execute(const std::string& sql, uint64_t transaction_id) {
     using Out = Reply<ExecuteOutcome>;
 
     grpc::ClientContext context;
     pb::ExecuteRequest  request;
     pb::ExecuteResponse response;
     request.set_sql(sql);
+    request.set_transaction_id(transaction_id);
     grpc::Status status = impl_->stub->Execute(&context, request, &response);
     if (!status.ok()) {
         return Out::err(impl_->transportError(status));
@@ -206,20 +211,21 @@ Reply<ExecuteOutcome> Client::execute(const std::string& sql) {
     return Out::err("The server sent an empty reply");
 }
 
-Reply<std::vector<TableDescription>> Client::listTables() {
-    auto listing = describeCatalog();
+Reply<std::vector<TableDescription>> Client::listTables(uint64_t transaction_id) {
+    auto listing = describeCatalog(transaction_id);
     if (!listing.isOk()) {
         return Reply<std::vector<TableDescription>>::err(listing.error());
     }
     return Reply<std::vector<TableDescription>>::ok(std::move(listing.take().tables));
 }
 
-Reply<CatalogListing> Client::describeCatalog() {
+Reply<CatalogListing> Client::describeCatalog(uint64_t transaction_id) {
     using Out = Reply<CatalogListing>;
 
     grpc::ClientContext context;
     context.set_deadline(std::chrono::system_clock::now() + CALL_TIMEOUT);
     pb::ListTablesRequest  request;
+    request.set_transaction_id(transaction_id);
     pb::ListTablesResponse response;
     grpc::Status           status = impl_->stub->ListTables(&context, request, &response);
     if (!status.ok()) {

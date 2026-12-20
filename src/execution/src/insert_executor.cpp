@@ -45,6 +45,10 @@ InsertExecutor::InsertExecutor(ExecutionContext* context, const InsertPlanNode* 
     : AbstractExecutor(context), plan_(plan), child_(std::move(child)) {}
 
 Result<void> InsertExecutor::init() {
+    if (auto* txn = context()->transaction()) {
+        auto locked = txn->lock(transaction::Resource::tableLock(plan_->table().table_id), transaction::LockMode::IX);
+        if (locked.isErr()) return locked;
+    }
     auto heap_result = context()->tableHeap(plan_->table());
     if (heap_result.isErr()) {
         return Result<void>::err(heap_result.error());
@@ -95,7 +99,7 @@ Result<bool> InsertExecutor::next(Tuple* out) {
         if (coerced.isErr()) {
             return Result<bool>::err(coerced.error());
         }
-        auto insert_result = heap_->insertRow(coerced.value());
+        auto insert_result = heap_->insertRow(coerced.value(), context()->transaction());
         if (insert_result.isErr()) {
             return Result<bool>::err(insert_result.error());
         }

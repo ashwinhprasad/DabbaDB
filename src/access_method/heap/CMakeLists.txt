@@ -12,4 +12,4 @@ target_include_directories(access_method_heap
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-target_link_libraries(access_method_heap PUBLIC access_method_schema storage_buffer_pool)
+target_link_libraries(access_method_heap PUBLIC access_method_schema storage_buffer_pool transaction)

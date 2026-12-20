@@ -149,7 +149,11 @@ Result<SystemCatalog> SystemCatalog::open(BufferPoolManager& bpm) {
 Result<void> SystemCatalog::registerTable(const std::string& table_name,
                                            const std::string& file_name,
                                            LogicalPageId       table_id,
-                                           const Schema&        schema) {
+                                           const Schema&        schema, transaction::Transaction* txn) {
+    if (txn) {
+        auto locked = txn->lock(transaction::Resource::catalog(), transaction::LockMode::X);
+        if (locked.isErr()) return locked;
+    }
     for (auto it = dabbadb_tables_.begin(); it.isValid(); it.next()) {
         auto row_result = it.row();
         if (row_result.isErr()) {
@@ -162,7 +166,7 @@ Result<void> SystemCatalog::registerTable(const std::string& table_name,
     }
 
     Row table_row(std::vector<Value>{static_cast<int64_t>(table_id), table_name, file_name});
-    auto insert_table_result = dabbadb_tables_.insertRow(table_row);
+    auto insert_table_result = dabbadb_tables_.insertRow(table_row, txn);
     if (insert_table_result.isErr()) {
         return Result<void>::err(insert_table_result.error());
     }
@@ -177,7 +181,7 @@ Result<void> SystemCatalog::registerTable(const std::string& table_name,
             static_cast<int32_t>(column.length),
             static_cast<int32_t>(i),
         });
-        auto insert_column_result = dabbadb_columns_.insertRow(column_row);
+        auto insert_column_result = dabbadb_columns_.insertRow(column_row, txn);
         if (insert_column_result.isErr()) {
             return Result<void>::err(insert_column_result.error());
         }
@@ -186,7 +190,11 @@ Result<void> SystemCatalog::registerTable(const std::string& table_name,
     return Result<void>::ok();
 }
 
-Result<std::vector<std::string>> SystemCatalog::listTables() {
+Result<std::vector<std::string>> SystemCatalog::listTables(transaction::Transaction* txn) {
+    if (txn) {
+        auto locked = txn->lock(transaction::Resource::catalog(), transaction::LockMode::S);
+        if (locked.isErr()) return Result<std::vector<std::string>>::err(locked.error());
+    }
     std::vector<std::string> names;
     for (auto it = dabbadb_tables_.begin(); it.isValid(); it.next()) {
         auto row_result = it.row();
@@ -198,7 +206,11 @@ Result<std::vector<std::string>> SystemCatalog::listTables() {
     return Result<std::vector<std::string>>::ok(std::move(names));
 }
 
-Result<TableInfo> SystemCatalog::getTableInfo(const std::string& table_name) {
+Result<TableInfo> SystemCatalog::getTableInfo(const std::string& table_name, transaction::Transaction* txn) {
+    if (txn) {
+        auto locked = txn->lock(transaction::Resource::catalog(), transaction::LockMode::S);
+        if (locked.isErr()) return Result<TableInfo>::err(locked.error());
+    }
     TableInfo info;
     bool      found = false;
 

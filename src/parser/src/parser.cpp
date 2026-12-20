@@ -181,6 +181,16 @@ private:
                 case Keyword::Delete: return deleteFrom();
                 case Keyword::Create: return createTable();
                 case Keyword::Drop:   return dropTable();
+                case Keyword::Begin:
+                case Keyword::Commit:
+                case Keyword::End:
+                case Keyword::Rollback: {
+                    auto keyword = advance().keyword;
+                    acceptKeyword(Keyword::Transaction);
+                    using Action = TransactionStatement::Action;
+                    return Statement(TransactionStatement{keyword == Keyword::Begin ? Action::Begin :
+                        keyword == Keyword::Rollback ? Action::Rollback : Action::Commit});
+                }
                 default:              break;
             }
         }

@@ -41,6 +41,8 @@ const char* errorCodeName(storage::Error::Code code) {
         case Code::ColumnNotFound:         return "ColumnNotFound";
         case Code::PlanInvalid:            return "PlanInvalid";
         case Code::ExecutorNotInitialized: return "ExecutorNotInitialized";
+        case Code::LockTimeout:            return "LockTimeout";
+        case Code::TransactionAborted:     return "TransactionAborted";
     }
     return "Unknown";
 }

@@ -38,6 +38,8 @@ struct ResultSet {
     int64_t rows_affected = 0;
     double  elapsed_ms    = 0;
     std::string warning;
+    uint64_t transaction_id = 0;
+    std::string transaction_state;
 };
 
 // The server understood the request, but the statement failed.
@@ -50,6 +52,8 @@ struct StatementError {
     bool        has_position = false;
     std::size_t line         = 0;
     std::size_t column       = 0;
+    uint64_t transaction_id = 0;
+    std::string transaction_state;
 };
 
 using ExecuteOutcome = std::variant<ResultSet, StatementError>;

@@ -58,6 +58,8 @@ void fill(pb::Value* out, const access_method::Value& value) {
 }
 
 void fill(pb::Error* out, const db::QueryError& error) {
+    out->set_transaction_id(error.transaction_id);
+    out->set_transaction_state(error.transaction_state);
     out->set_stage(toProto(error.stage));
     out->set_code(error.code);
     out->set_message(error.message);
@@ -90,6 +92,8 @@ void fill(pb::ResultSet* out, const db::QueryResult& result) {
     out->set_rows_affected(result.rows_affected);
     out->set_elapsed_ms(result.elapsed_ms);
     out->set_warning(result.warning);
+    out->set_transaction_id(result.transaction_id);
+    out->set_transaction_state(result.transaction_state);
 }
 
 void fill(pb::TableDescription* out, const catalog::TableInfo& table) {
@@ -104,6 +108,7 @@ void fill(pb::TableDescription* out, const catalog::TableInfo& table) {
 class Service final : public pb::DabbaDB::Service {
 public:
     explicit Service(db::Database& database) : database_(database) {}
+    void shutdownTransactions() { database_.shutdownTransactions(); }
 
     grpc::Status Ping(grpc::ServerContext*, const pb::PingRequest*, pb::PingResponse* response) override {
         response->set_version(VERSION);
@@ -112,7 +117,7 @@ public:
 
     grpc::Status Execute(grpc::ServerContext*, const pb::ExecuteRequest* request,
                          pb::ExecuteResponse* response) override {
-        db::QueryOutcome outcome = database_.execute(request->sql());
+        db::QueryOutcome outcome = database_.execute(request->sql(), request->transaction_id());
         if (const auto* result = std::get_if<db::QueryResult>(&outcome)) {
             fill(response->mutable_result(), *result);
         } else {
@@ -121,9 +126,9 @@ public:
         return grpc::Status::OK;
     }
 
-    grpc::Status ListTables(grpc::ServerContext*, const pb::ListTablesRequest*,
+    grpc::Status ListTables(grpc::ServerContext*, const pb::ListTablesRequest* request,
                             pb::ListTablesResponse* response) override {
-        auto tables = database_.describeTables();
+        auto tables = database_.describeTables(request->transaction_id());
         if (tables.isErr()) {
             fill(response->mutable_error(), tables.error());
             return grpc::Status::OK;
@@ -182,6 +187,7 @@ Result<std::unique_ptr<Server>> Server::start(db::Database& database, const std:
 int Server::port() const { return impl_->port; }
 
 void Server::shutdown() {
+    impl_->service.shutdownTransactions();
     impl_->grpc_server->Shutdown(std::chrono::system_clock::now() + SHUTDOWN_GRACE);
 }
 

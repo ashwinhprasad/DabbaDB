@@ -220,6 +220,10 @@ std::string toString(const Statement& statement) {
             return "(delete " + s.table + renderWhere(s.where) + ")";
         }
         std::string operator()(const CreateTableStatement& s) const { return renderCreate(s); }
+        std::string operator()(const TransactionStatement& s) const {
+            using Action = TransactionStatement::Action;
+            return s.action == Action::Begin ? "(begin)" : s.action == Action::Commit ? "(commit)" : "(rollback)";
+        }
         std::string operator()(const DropTableStatement& s) const {
             return std::string("(drop-table ") + (s.if_exists ? "if-exists " : "") + s.table + ")";
         }

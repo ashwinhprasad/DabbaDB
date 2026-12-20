@@ -15,18 +15,18 @@
 
 namespace execution {
 
+// Shared by all concurrent statement contexts for one database. Entries have
+// stable addresses; only cache lookup/open is serialized, never query execution.
+struct HeapCache {
+    std::mutex mutex;
+    std::unordered_map<storage::LogicalPageId, access_method::TableHeap> heaps;
+};
+
 // The per-query environment every executor is handed: the buffer pool, the
 // catalog, and the one authoritative TableHeap per table.
 //
-// IMPORTANT: the TableHeap cache is a correctness requirement, not an
-// optimization. TableHeap caches last_page_id_, and appendNewDataPage()
-// unconditionally rewrites that page's next-page link. If two TableHeap objects
-// are open on the same table, the first time one of them appends a page the
-// other's cached id goes stale, and its next append overwrites a next-pointer
-// that already points somewhere -- silently truncating the chain and orphaning
-// every page the first one added. A DML executor and the scan beneath it
-// therefore MUST share one instance, and only one ExecutionContext may be live
-// against a database at a time.
+// Concurrent contexts share HeapCache so each table has one append target and
+// append mutex. The transaction context is always statement-local.
 //
 // LIFETIME: heaps are handed out as raw non-owning pointers into heaps_.
 // std::unordered_map is node-based and keeps references stable across insertion,
@@ -41,7 +41,9 @@ public:
     // created on first use. The default is a per-process directory under the system
     // temp path, so a context built without one still works.
     ExecutionContext(storage::BufferPoolManager& buffer_pool, catalog::SystemCatalog& catalog,
-                     std::filesystem::path temp_dir = {});
+                     std::filesystem::path temp_dir = {}, transaction::Transaction* txn = nullptr,
+                     std::shared_ptr<HeapCache> heaps = {});
+    transaction::Transaction* transaction() const { return transaction_; }
 
     // Non-copyable and non-movable: raw pointers into heaps_ escape to executors.
     ExecutionContext(const ExecutionContext&)            = delete;
@@ -73,7 +75,8 @@ private:
     uint64_t                    next_temp_id_ = 0;
 
     // Keyed by table_id -- the header page id, which is a table's true identity.
-    std::unordered_map<storage::LogicalPageId, access_method::TableHeap> heaps_;
+    std::shared_ptr<HeapCache> heaps_;
+    transaction::Transaction* transaction_;
 };
 
 } // namespace execution

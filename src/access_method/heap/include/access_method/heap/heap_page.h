@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <functional>
 
 namespace access_method::heap_page {
 
@@ -73,7 +74,8 @@ SlotEntry slotAt(const storage::Page& page, uint16_t slot_num);
 // appends a new slot if there is room. Returns the new slot number, or nullopt
 // if the page has no space for it.
 std::optional<uint16_t> insertRecord(storage::Page& page, const std::byte* record,
-                                      uint16_t record_size);
+                                       uint16_t record_size,
+                                       const std::function<bool(uint16_t)>& reserve = {});
 
 // Tombstones a slot (marks offset with TOMBSTONE_OFFSET_MARKER, preserves
 // length for future reuse). Returns false if slot_num is out of range or

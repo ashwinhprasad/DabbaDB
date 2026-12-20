@@ -9,7 +9,12 @@ namespace parser {
 
 namespace {
 
-constexpr std::array<std::pair<Keyword, const char*>, 41> KEYWORDS = {{
+constexpr std::array<std::pair<Keyword, const char*>, 46> KEYWORDS = {{
+    {Keyword::Begin, "BEGIN"},
+    {Keyword::Transaction, "TRANSACTION"},
+    {Keyword::Commit, "COMMIT"},
+    {Keyword::End, "END"},
+    {Keyword::Rollback, "ROLLBACK"},
     {Keyword::Select,   "SELECT"},
     {Keyword::Distinct, "DISTINCT"},
     {Keyword::From,     "FROM"},

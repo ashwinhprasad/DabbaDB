@@ -40,6 +40,10 @@ const char* commandTag(const parser::Statement& statement) {
         const char* operator()(const parser::DeleteStatement&) const { return "DELETE"; }
         const char* operator()(const parser::CreateTableStatement&) const { return "CREATE TABLE"; }
         const char* operator()(const parser::DropTableStatement&) const { return "DROP TABLE"; }
+        const char* operator()(const parser::TransactionStatement& s) const {
+            using Action = parser::TransactionStatement::Action;
+            return s.action == Action::Begin ? "BEGIN" : s.action == Action::Commit ? "COMMIT" : "ROLLBACK";
+        }
     };
     return std::visit(Visitor{}, statement);
 }
@@ -65,10 +69,13 @@ Result<std::unique_ptr<Database>> Database::open(Options options) {
 }
 
 Database::~Database() {
+    shutdownTransactions();
     if (bpm_ != nullptr) {
         (void)bpm_->flushAll();
     }
-    context_.reset();
+    deadlocks_.reset();
+    transactions_.reset();
+    heaps_.reset();
     catalog_.reset();
     bpm_.reset();
     directory_.reset();
@@ -120,33 +127,135 @@ Result<void> Database::openFiles() {
     // Spill files from a crashed run are garbage: nothing refers to them.
     const fs::path temp_dir = data_dir / TEMP_DIR_NAME;
     fs::remove_all(temp_dir, ec);
-    context_ = std::make_unique<execution::ExecutionContext>(*bpm_, *catalog_, temp_dir);
+    transactions_ = std::make_unique<transaction::TransactionManager>(locks_, temp_dir,
+        options_.lock_timeout, options_.undo_memory_threshold);
+    deadlocks_ = std::make_unique<transaction::DeadlockDetector>(locks_, *transactions_);
+    deadlocks_->start();
 
     return bpm_->flushAll();
 }
 
-QueryOutcome Database::execute(std::string_view sql) {
-    std::lock_guard<std::mutex> lock(mutex_);
+QueryOutcome Database::execute(std::string_view sql, transaction::TransactionId transaction_id) {
+    using transaction::State;
+    using Action = parser::TransactionStatement::Action;
+    auto parsed = parser::parse(sql);
+    const auto* control = parsed.isOk() ? std::get_if<parser::TransactionStatement>(&parsed.value()) : nullptr;
+    std::shared_ptr<transaction::Transaction> txn;
+    {
+        std::lock_guard admission(mutex_);
+        if (shutting_down_) return makeError(Stage::Execute, "DatabaseClosed", "Database is shutting down");
+        if (transaction_id) {
+            txn = transactions_->find(transaction_id);
+            if (!txn) {
+                auto error = makeError(Stage::Execute, "InvalidTransaction", "Unknown or completed transaction id");
+                error.transaction_id = transaction_id;
+                error.transaction_state = "closed";
+                return error;
+            }
+        } else {
+            if (control && control->action != Action::Begin)
+                return makeError(Stage::Execute, "NoTransaction", "Transaction id is required");
+            txn = transactions_->begin();
+        }
+    }
+    if (control && control->action == Action::Rollback) transactions_->cancel(*txn);
+    std::unique_lock execution(txn->execution);
+    auto attach = [&](QueryOutcome outcome) {
+        std::visit([&](auto& value) {
+            value.transaction_id = txn->id;
+            value.transaction_state = transaction::stateName(txn->state);
+        }, outcome);
+        return outcome;
+    };
+    auto fail = [&](QueryError error) -> QueryOutcome {
+        if (txn->state == State::Active || txn->state == State::Aborting || txn->state == State::Committing) {
+            auto undone = rollback(*txn);
+            if (undone.isErr()) {
+                error.code = "RollbackFailed";
+                error.message += "; rollback failed: " + undone.error().message;
+            }
+        }
+        return attach(std::move(error));
+    };
     try {
-        return run(sql);
+        if (control && control->action == Action::Rollback) {
+            if (txn->state != State::Aborted) {
+                auto undone = rollback(*txn);
+                if (undone.isErr()) return attach(makeError(Stage::Execute, "RollbackFailed", undone.error().message));
+            }
+            QueryResult result;
+            result.command_tag = "ROLLBACK";
+            return attach(result);
+        }
+        if (txn->state != State::Active || txn->cancelled)
+            return fail(makeError(Stage::Execute, "TransactionAborted", "Transaction is not active"));
+        if (parsed.isErr()) return fail(makeError(Stage::Parse, "ParseError", parsed.error().message, parsed.error().pos));
+        if (control && control->action == Action::Begin) {
+            if (transaction_id) return fail(makeError(Stage::Execute, "NestedTransaction", "Nested transactions are not supported"));
+            QueryResult result;
+            result.command_tag = "BEGIN";
+            return attach(result);
+        }
+        QueryOutcome outcome;
+        if (control) {
+            QueryResult result;
+            result.command_tag = "COMMIT";
+            outcome = result;
+        } else {
+            ++txn->statement;
+            outcome = run(parsed.value(), *txn);
+        }
+        if (auto* error = std::get_if<QueryError>(&outcome)) return fail(*error);
+        if (txn->cancelled) return fail(makeError(Stage::Execute, "TransactionAborted", "Transaction cancelled"));
+        if (!transaction_id || control) {
+            txn->state = State::Committing;
+            if (txn->undo.size()) {
+                auto flushed = bpm_->flushAll();
+                if (flushed.isErr()) return fail(makeError(Stage::Execute, errorCodeName(flushed.error().code), flushed.error().message));
+            }
+            transactions_->commit(*txn);
+        }
+        return attach(std::move(outcome));
     } catch (const std::exception& e) {
-        return makeError(Stage::Internal, "Internal", e.what());
+        return fail(makeError(Stage::Internal, "Internal", e.what()));
     } catch (...) {
-        return makeError(Stage::Internal, "Internal", "unknown exception");
+        return fail(makeError(Stage::Internal, "Internal", "unknown exception"));
     }
 }
 
-QueryOutcome Database::run(std::string_view sql) {
-    const auto started = std::chrono::steady_clock::now();
+Result<void> Database::rollback(transaction::Transaction& txn) {
+    auto result = transactions_->abort(txn, [&](const transaction::UndoRecord& record) {
+        return access_method::TableHeap::applyUndo(*bpm_, record);
+    });
+    if (result.isErr()) return result;
+    return bpm_->flushAll();
+}
 
-    auto parsed = parser::parse(sql);
-    if (parsed.isErr()) {
-        return makeError(Stage::Parse, "ParseError", parsed.error().message, parsed.error().pos);
+void Database::shutdownTransactions() {
+    if (!transactions_) return;
+    std::vector<std::shared_ptr<transaction::Transaction>> sessions;
+    {
+        std::lock_guard admission(mutex_);
+        shutting_down_ = true;
+        sessions = transactions_->active();
+        for (const auto& txn : sessions) transactions_->cancel(*txn);
     }
-    const parser::Statement& statement = parsed.value();
-    const bool is_select               = std::holds_alternative<parser::SelectStatement>(statement);
+    deadlocks_->stop();
+    for (const auto& txn : sessions) {
+        std::lock_guard execution(txn->execution);
+        if (txn->state != transaction::State::Committed && txn->state != transaction::State::Aborted)
+            (void)rollback(*txn);
+    }
+}
 
-    planner::SystemCatalogReader reader(*catalog_);
+QueryOutcome Database::run(const parser::Statement& statement, transaction::Transaction& txn) {
+    const auto started = std::chrono::steady_clock::now();
+    const bool is_select               = std::holds_alternative<parser::SelectStatement>(statement);
+    auto catalog_lock = txn.lock(transaction::Resource::catalog(),
+        std::holds_alternative<parser::CreateTableStatement>(statement) ? transaction::LockMode::X : transaction::LockMode::S);
+    if (catalog_lock.isErr()) return makeError(Stage::Execute, errorCodeName(catalog_lock.error().code), catalog_lock.error().message);
+
+    planner::SystemCatalogReader reader(*catalog_, &txn);
     auto                         planned = planner::planStatement(statement, reader);
     if (planned.isErr()) {
         const planner::PlanError& error = planned.error();
@@ -166,17 +275,14 @@ QueryOutcome Database::run(std::string_view sql) {
     // A null root is a statement with nothing to run (CREATE TABLE IF NOT EXISTS of an
     // existing table, ...): it succeeds and touches 0 rows.
     if (root != nullptr) {
-        execution::ExecutionEngine engine(context_.get());
+        execution::ExecutionContext context(*bpm_, *catalog_,
+            options_.data_dir / TEMP_DIR_NAME / ("query_" + std::to_string(txn.id) + "_" + std::to_string(txn.statement)),
+            &txn, heaps_);
+        execution::ExecutionEngine engine(&context);
         auto                       run = engine.execute(root.get());
-
-        // DML and DDL have already hit the buffer pool even if a later step failed.
-        Result<void> flushed = is_select ? Result<void>::ok() : bpm_->flushAll();
 
         if (run.isErr()) {
             return makeError(Stage::Execute, errorCodeName(run.error().code), run.error().message);
-        }
-        if (flushed.isErr()) {
-            result.warning = "Flushing to disk failed: " + flushed.error().message;
         }
 
         std::vector<access_method::Row> rows = run.take();
@@ -199,22 +305,33 @@ QueryOutcome Database::run(std::string_view sql) {
     return result;
 }
 
-Result<std::vector<catalog::TableInfo>> Database::describeTables() {
-    std::lock_guard<std::mutex> lock(mutex_);
+Result<std::vector<catalog::TableInfo>> Database::describeTables(transaction::TransactionId transaction_id) {
     using Out = Result<std::vector<catalog::TableInfo>>;
-
-    auto names = catalog_->listTables();
+    std::shared_ptr<transaction::Transaction> txn;
+    {
+        std::lock_guard admission(mutex_);
+        if (shutting_down_) return Out::err(Error::transactionAborted("Database is shutting down"));
+        txn = transaction_id ? transactions_->find(transaction_id) : transactions_->begin();
+    }
+    if (!txn) return Out::err(Error::transactionAborted("Unknown transaction id"));
+    std::lock_guard execution(txn->execution);
+    auto failure = [&](const Error& error) {
+        (void)rollback(*txn);
+        return Out::err(error);
+    };
+    auto names = catalog_->listTables(txn.get());
     if (names.isErr()) {
-        return Out::err(names.error());
+        return failure(names.error());
     }
     std::vector<catalog::TableInfo> tables;
     for (const std::string& name : names.value()) {
-        auto info = catalog_->getTableInfo(name);
+        auto info = catalog_->getTableInfo(name, txn.get());
         if (info.isErr()) {
-            return Out::err(info.error());
+            return failure(info.error());
         }
         tables.push_back(info.take());
     }
+    if (!transaction_id) transactions_->commit(*txn);
     return Out::ok(std::move(tables));
 }
 

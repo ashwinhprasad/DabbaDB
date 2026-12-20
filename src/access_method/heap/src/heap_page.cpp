@@ -67,7 +67,8 @@ SlotEntry slotAt(const Page& page, uint16_t slot_num) {
     return entry;
 }
 
-std::optional<uint16_t> insertRecord(Page& page, const std::byte* record, uint16_t record_size) {
+std::optional<uint16_t> insertRecord(Page& page, const std::byte* record, uint16_t record_size,
+                                     const std::function<bool(uint16_t)>& reserve) {
     const uint16_t count = slotCount(page);
 
     // First, try to reuse a tombstoned slot with sufficient space. For
@@ -75,6 +76,7 @@ std::optional<uint16_t> insertRecord(Page& page, const std::byte* record, uint16
     for (uint16_t slot_num = 0; slot_num < count; ++slot_num) {
         SlotEntry entry = slotAt(page, slot_num);
         if (entry.isDeleted() && entry.actualLength() >= record_size) {
+            if (reserve && !reserve(slot_num)) continue;
             // Reuse this slot: write at the preserved offset, clear tombstone flag.
             std::memcpy(page.raw() + entry.offset, record, record_size);
             writeSlot(page, slot_num, entry.offset, record_size);
@@ -87,6 +89,7 @@ std::optional<uint16_t> insertRecord(Page& page, const std::byte* record, uint16
     if (needed > freeSpaceBytes(page)) {
         return std::nullopt;
     }
+    if (reserve && !reserve(count)) return std::nullopt;
 
     const uint16_t free_space_offset = page.read<uint16_t>(FREE_SPACE_OFFSET_OFFSET);
     const uint16_t new_offset        = static_cast<uint16_t>(free_space_offset - record_size);

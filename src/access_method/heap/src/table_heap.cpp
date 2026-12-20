@@ -169,7 +169,11 @@ Result<TableHeap> TableHeap::open(storage::BufferPoolManager& bpm, LogicalPageId
         TableHeap(&bpm, table_id, std::move(schema), first_page_id, last_page_id, file_name));
 }
 
-Result<RID> TableHeap::insertRow(const Row& row) {
+Result<RID> TableHeap::insertRow(const Row& row, transaction::Transaction* txn) {
+    if (txn) {
+        auto locked = txn->lock(transaction::Resource::tableLock(header_page_id_), transaction::LockMode::IX);
+        if (locked.isErr()) return Result<RID>::err(locked.error());
+    }
     std::vector<std::byte> buffer(schema_.rowSize());
     auto serialize_result = row.serialize(schema_, buffer.data());
     if (serialize_result.isErr()) {
@@ -178,6 +182,7 @@ Result<RID> TableHeap::insertRow(const Row& row) {
     const uint16_t record_size = static_cast<uint16_t>(serialize_result.take());
     constexpr size_t kMaxPageAppendAttempts = 1000;
     size_t append_attempts = 0;
+    std::lock_guard append_lock(*append_mutex_);
 
     for (;;) {
         auto guard_result = bpm_->fetchWrite(last_page_id_);
@@ -186,7 +191,22 @@ Result<RID> TableHeap::insertRow(const Row& row) {
         }
         auto guard = guard_result.take();
 
-        auto slot = heap_page::insertRecord(guard.mutablePage(), buffer.data(), record_size);
+        std::optional<Error> undo_error;
+        auto reserve = [&](uint16_t slot) {
+            if (undo_error) return false;
+            if (!txn) return true;
+            // Nonblocking reservation under the page latch: never publish a row
+            // without X, and never reuse a slot still protected by another txn.
+            if (!txn->locks.tryAcquire(txn->id,
+                    transaction::Resource::row(header_page_id_, last_page_id_, slot), transaction::LockMode::X))
+                return false;
+            auto saved = recordBefore(txn, guard.page(), RID{last_page_id_, slot},
+                                      slot == heap_page::slotCount(guard.page()));
+            if (saved.isErr()) { undo_error = saved.error(); return false; }
+            return true;
+        };
+        auto slot = heap_page::insertRecord(guard.mutablePage(), buffer.data(), record_size, reserve);
+        if (undo_error) return Result<RID>::err(*undo_error);
         if (slot.has_value()) {
             return Result<RID>::ok(RID{last_page_id_, *slot});
         }
@@ -209,7 +229,9 @@ Result<RID> TableHeap::insertRow(const Row& row) {
     }
 }
 
-Result<Row> TableHeap::getRow(RID rid) {
+Result<Row> TableHeap::getRow(RID rid, transaction::Transaction* txn) {
+    auto locked = lockRow(txn, rid, false);
+    if (locked.isErr()) return Result<Row>::err(locked.error());
     // RIDs should only reference data pages, not the header page.
     if (rid.page_id == header_page_id_) {
         return Result<Row>::err(Error::recordNotFound("RID does not refer to a live row"));
@@ -239,7 +261,9 @@ Result<Row> TableHeap::getRow(RID rid) {
     return Row::deserialize(schema_, buffer.data());
 }
 
-Result<RID> TableHeap::updateRow(RID rid, const Row& row) {
+Result<RID> TableHeap::updateRow(RID rid, const Row& row, transaction::Transaction* txn) {
+    auto locked = lockRow(txn, rid, true);
+    if (locked.isErr()) return Result<RID>::err(locked.error());
     // RIDs should only reference data pages, not the header page.
     if (rid.page_id == header_page_id_) {
         return Result<RID>::err(Error::recordNotFound("RID does not refer to a live row"));
@@ -270,6 +294,8 @@ Result<RID> TableHeap::updateRow(RID rid, const Row& row) {
         }
 
         if (new_size <= slot.actualLength()) {
+            auto saved = recordBefore(txn, guard.page(), rid);
+            if (saved.isErr()) return Result<RID>::err(saved.error());
             heap_page::updateRecord(guard.mutablePage(), rid.slot_num, buffer.data(), new_size);
             return Result<RID>::ok(rid);
         }
@@ -281,20 +307,22 @@ Result<RID> TableHeap::updateRow(RID rid, const Row& row) {
     // insertRow() takes its own fetchWrite(last_page_id_), and rid.page_id ==
     // last_page_id_ is the ordinary case for a recently-appended row; holding
     // both would self-deadlock on the frame's latch.
-    auto insert_result = insertRow(row);
+    auto insert_result = insertRow(row, txn);
     if (insert_result.isErr()) {
         return Result<RID>::err(insert_result.error());
     }
     const RID new_rid = insert_result.take();
 
-    auto delete_result = deleteRow(rid);
+    auto delete_result = deleteRow(rid, txn);
     if (delete_result.isErr()) {
         return Result<RID>::err(delete_result.error());
     }
     return Result<RID>::ok(new_rid);
 }
 
-Result<void> TableHeap::deleteRow(RID rid) {
+Result<void> TableHeap::deleteRow(RID rid, transaction::Transaction* txn) {
+    auto locked = lockRow(txn, rid, true);
+    if (locked.isErr()) return locked;
     // RIDs should only reference data pages, not the header page.
     if (rid.page_id == header_page_id_) {
         return Result<void>::err(Error::recordNotFound("RID does not refer to a live row"));
@@ -312,12 +340,62 @@ Result<void> TableHeap::deleteRow(RID rid) {
         || heap_page::slotAt(guard.page(), rid.slot_num).isDeleted()) {
         return Result<void>::err(Error::recordNotFound("RID does not refer to a live row"));
     }
+    auto saved = recordBefore(txn, guard.page(), rid);
+    if (saved.isErr()) return saved;
     heap_page::deleteRecord(guard.mutablePage(), rid.slot_num);
     return Result<void>::ok();
 }
 
-TableIterator TableHeap::begin() const {
-    return TableIterator(bpm_, &schema_, first_page_id_);
+TableIterator TableHeap::begin(transaction::Transaction* txn) const {
+    return TableIterator(bpm_, &schema_, first_page_id_, header_page_id_, txn);
+}
+
+Result<void> TableHeap::lockRow(transaction::Transaction* txn, RID rid, bool write) {
+    if (!txn) return Result<void>::ok();
+    using transaction::LockMode;
+    using transaction::Resource;
+    auto table = txn->lock(Resource::tableLock(header_page_id_), write ? LockMode::IX : LockMode::IS);
+    if (table.isErr()) return table;
+    return txn->lock(Resource::row(header_page_id_, rid.page_id, rid.slot_num), write ? LockMode::X : LockMode::S);
+}
+
+Result<void> TableHeap::recordBefore(transaction::Transaction* txn, const Page& page, RID rid, bool inserted) {
+    if (!txn) return Result<void>::ok();
+    transaction::UndoRecord record;
+    record.table = header_page_id_;
+    record.page = rid.page_id;
+    record.slot = rid.slot_num;
+    record.inserted = inserted;
+    if (!inserted) {
+        auto slot = heap_page::slotAt(page, rid.slot_num);
+        record.offset = slot.offset;
+        record.length = slot.length;
+        record.bytes.assign(page.raw() + slot.offset, page.raw() + slot.offset + slot.actualLength());
+    }
+    return txn->record(std::move(record));
+}
+
+Result<void> TableHeap::applyUndo(storage::BufferPoolManager& bpm, const transaction::UndoRecord& record) {
+    auto fetched = bpm.fetchWrite(record.page);
+    if (fetched.isErr()) return Result<void>::err(fetched.error());
+    auto guard = fetched.take();
+    if (record.slot >= heap_page::slotCount(guard.page())) {
+        // A reserved new slot may have failed before publication.
+        if (record.inserted) return Result<void>::ok();
+        return Result<void>::err(Error::tableCorrupted("Undo slot is missing"));
+    }
+    auto& page = guard.mutablePage();
+    if (record.inserted) {
+        heap_page::deleteRecord(page, record.slot);
+    } else {
+        if (record.offset + record.bytes.size() > storage::PAGE_SIZE)
+            return Result<void>::err(Error::tableCorrupted("Invalid undo before-image"));
+        std::memcpy(page.raw() + record.offset, record.bytes.data(), record.bytes.size());
+        const auto slot_offset = heap_page::HEADER_SIZE + record.slot * heap_page::SLOT_SIZE;
+        page.write<uint16_t>(slot_offset, record.offset);
+        page.write<uint16_t>(slot_offset + 2, record.length);
+    }
+    return Result<void>::ok();
 }
 
 Result<void> TableHeap::appendNewDataPage() {

@@ -1,5 +1,7 @@
 #include "transaction/lock_manager.h"
 
+#include "storage/common/latch_tracker.h"
+
 namespace transaction {
 using storage::Error;
 using storage::Result;
@@ -44,6 +46,7 @@ bool LockManager::hierarchyValid(TransactionId id, Resource resource, LockMode m
 
 Result<void> LockManager::acquire(TransactionId id, Resource resource, LockMode mode,
                                   std::chrono::milliseconds timeout) {
+    storage::latch_tracker::checkNoLatchHeld("LockManager::acquire (blocking lock)");
     std::unique_lock lock(mutex_);
     if (cancelled_.contains(id)) return Result<void>::err(Error::transactionAborted("Transaction cancelled"));
     if (!hierarchyValid(id, resource, mode)) {
@@ -101,6 +104,52 @@ void LockManager::releaseAll(TransactionId id) {
     }
     cancelled_.erase(id);
     changed_.notify_all();
+}
+
+std::optional<LockMode> LockManager::heldMode(TransactionId id, Resource resource) const {
+    std::lock_guard lock(mutex_);
+    auto queue = queues_.find(resource);
+    if (queue == queues_.end()) return std::nullopt;
+    auto held = queue->second.granted.find(id);
+    if (held == queue->second.granted.end()) return std::nullopt;
+    return held->second;
+}
+
+bool LockManager::heldExclusivelyByOther(TransactionId id, Resource resource) const {
+    std::lock_guard lock(mutex_);
+    auto queue = queues_.find(resource);
+    if (queue == queues_.end()) return false;
+    for (const auto& [owner, mode] : queue->second.granted)
+        if (owner != id && mode == LockMode::X) return true;
+    return false;
+}
+
+std::set<uint16_t> LockManager::slotsExclusivelyHeldByOthers(TransactionId id, uint32_t table,
+                                                             uint32_t page) const {
+    std::lock_guard lock(mutex_);
+    std::set<uint16_t> slots;
+    // Resource orders by (kind, table, page, slot), so one page's rows are contiguous.
+    auto it  = queues_.lower_bound(Resource::row(table, page, 0));
+    auto end = queues_.upper_bound(Resource::row(table, page, UINT16_MAX));
+    for (; it != end; ++it) {
+        for (const auto& [owner, mode] : it->second.granted) {
+            if (owner != id && mode == LockMode::X) {
+                slots.insert(it->first.slot);
+                break;
+            }
+        }
+    }
+    return slots;
+}
+
+bool LockManager::releaseRow(TransactionId id, Resource resource) {
+    if (resource.kind != Resource::Kind::Row) return false;
+    std::lock_guard lock(mutex_);
+    auto queue = queues_.find(resource);
+    if (queue == queues_.end() || queue->second.granted.erase(id) == 0) return false;
+    if (queue->second.granted.empty() && queue->second.waiting.empty()) queues_.erase(queue);
+    changed_.notify_all();
+    return true;
 }
 
 std::vector<LockManager::Wait> LockManager::waits() const {

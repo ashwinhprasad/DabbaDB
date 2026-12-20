@@ -3,6 +3,7 @@
 #include "storage/buffer_pool/buffer_pool_manager.h"
 #include "storage/disk/disk_manager.h"
 #include "storage/buffer_pool/page_guard.h"
+#include "storage/common/latch_tracker.h"
 
 #include "fake_page_directory.h"
 
@@ -209,4 +210,33 @@ TEST_F(PageGuardTest, ResultTakeYieldsWorkingGuard) {
     ASSERT_TRUE(guard.isValid());
     guard.mutablePage().write<uint64_t>(16, 0x1234567890ABCDEFULL);
     EXPECT_EQ(guard.page().read<uint64_t>(16), 0x1234567890ABCDEFULL);
+}
+
+// ─── Latch tracking ──────────────────────────────────────────────────────────
+
+TEST_F(PageGuardTest, GuardsAreCountedByTheLatchTracker) {
+    BufferPoolManager bpm(4, dm_, *directory_, NO_FLUSHER);
+    ASSERT_EQ(latch_tracker::latchesHeld(), 0);
+
+    auto created = bpm.newPage("data");
+    ASSERT_TRUE(created.isOk()) << created.error().message;
+    auto write_guard = created.take();
+    const LogicalPageId page_id = write_guard.pageId();
+    EXPECT_EQ(latch_tracker::latchesHeld(), 1);
+
+    WritePageGuard moved(std::move(write_guard)); // a move transfers, it does not add
+    EXPECT_EQ(latch_tracker::latchesHeld(), 1);
+    moved.drop();
+    EXPECT_EQ(latch_tracker::latchesHeld(), 0);
+
+    {
+        auto fetched = bpm.fetchRead(page_id);
+        ASSERT_TRUE(fetched.isOk());
+        auto read_guard = fetched.take();
+        EXPECT_EQ(latch_tracker::latchesHeld(), 1);
+        read_guard.drop();
+        read_guard.drop(); // idempotent
+        EXPECT_EQ(latch_tracker::latchesHeld(), 0);
+    }
+    EXPECT_EQ(latch_tracker::latchesHeld(), 0);
 }

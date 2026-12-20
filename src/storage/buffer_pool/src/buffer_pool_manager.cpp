@@ -1,6 +1,8 @@
 // src/storage/buffer_pool/src/buffer_pool_manager.cpp
 #include "storage/buffer_pool/buffer_pool_manager.h"
 
+#include "storage/common/latch_tracker.h"
+
 #include <sstream>
 #include <utility>
 
@@ -63,6 +65,7 @@ Result<ReadPageGuard> BufferPoolManager::fetchRead(LogicalPageId page_id) {
     // latch_ is NOT held here — invariant L1. The frame cannot be evicted or
     // repurposed underneath us because fetchInternal already pinned it.
     frames_[frame_index].latch.lock_shared();
+    latch_tracker::latchAcquired();
 
     return Result<ReadPageGuard>::ok(
         ReadPageGuard(this, frame_index, page_id, &frames_[frame_index].page));
@@ -76,6 +79,7 @@ Result<WritePageGuard> BufferPoolManager::fetchWrite(LogicalPageId page_id) {
 
     const FrameId frame_index = frame_result.value();
     frames_[frame_index].latch.lock();
+    latch_tracker::latchAcquired();
 
     return Result<WritePageGuard>::ok(
         WritePageGuard(this, frame_index, page_id,
@@ -108,6 +112,7 @@ Result<WritePageGuard> BufferPoolManager::newPage(const std::string& file_name) 
 
     const FrameId frame_index = frame_result.value();
     frames_[frame_index].latch.lock();
+    latch_tracker::latchAcquired();
 
     return Result<WritePageGuard>::ok(
         WritePageGuard(this, frame_index, allocated.page_id,
@@ -159,11 +164,13 @@ void BufferPoolManager::releaseRead(FrameId frame_index) {
     // only then take latch_ for the pin count. Doing it the other way round is
     // exactly the deadlock this design is most prone to.
     frames_[frame_index].latch.unlock_shared();
+    latch_tracker::latchReleased();
     unpinFrame(frame_index);
 }
 
 void BufferPoolManager::releaseWrite(FrameId frame_index) {
     frames_[frame_index].latch.unlock();
+    latch_tracker::latchReleased();
     unpinFrame(frame_index);
 }
 

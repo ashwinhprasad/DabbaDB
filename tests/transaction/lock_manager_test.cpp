@@ -3,12 +3,14 @@
 // Lock compatibility, upgrades, FIFO waiting, timeouts, cancellation and release.
 #include <gtest/gtest.h>
 
+#include "storage/common/latch_tracker.h"
 #include "transaction/lock_manager.h"
 
 #include <atomic>
 #include <chrono>
 #include <future>
 #include <mutex>
+#include <set>
 #include <vector>
 #include <thread>
 
@@ -246,6 +248,127 @@ TEST(LockManagerTest, ManyThreadsContendingOnOneRowAreMutuallyExclusive) {
     for (auto& t : threads) t.join();
     EXPECT_EQ(entered, 8);
     EXPECT_EQ(max_inside, 1);
+}
+
+// ---- additions for predicate pushdown ----------------------------------------
+
+TEST(LockManagerTest, HeldModeReportsWithoutAcquiring) {
+    LockManager locks;
+    EXPECT_FALSE(locks.heldMode(1, ROW1).has_value());
+    ASSERT_TRUE(locks.acquire(1, TABLE, LockMode::IX, LONG).isOk());
+    ASSERT_TRUE(locks.acquire(1, ROW1, LockMode::S, LONG).isOk());
+    EXPECT_EQ(locks.heldMode(1, ROW1), LockMode::S);
+    EXPECT_FALSE(locks.heldMode(2, ROW1).has_value());
+    ASSERT_TRUE(locks.acquire(1, ROW1, LockMode::X, LONG).isOk());
+    EXPECT_EQ(locks.heldMode(1, ROW1), LockMode::X);
+    EXPECT_EQ(locks.lockCount(2), 0u); // probing created nothing
+}
+
+TEST(LockManagerTest, HeldExclusivelyByOtherIgnoresSelfSharedAndQueuedRequests) {
+    LockManager locks;
+    for (TransactionId id : {1, 2, 3}) ASSERT_TRUE(locks.acquire(id, TABLE, LockMode::IX, LONG).isOk());
+    EXPECT_FALSE(locks.heldExclusivelyByOther(2, ROW1)); // nobody holds it
+
+    ASSERT_TRUE(locks.acquire(1, ROW1, LockMode::S, LONG).isOk());
+    EXPECT_FALSE(locks.heldExclusivelyByOther(2, ROW1)); // S is not X
+
+    ASSERT_TRUE(locks.acquire(1, ROW1, LockMode::X, LONG).isOk());
+    EXPECT_TRUE(locks.heldExclusivelyByOther(2, ROW1));
+    EXPECT_FALSE(locks.heldExclusivelyByOther(1, ROW1)); // our own X does not count
+    EXPECT_FALSE(locks.heldExclusivelyByOther(2, ROW2)); // other rows unaffected
+
+    // A queued X request has not been granted, so it does not count yet.
+    auto waiting = std::async(std::launch::async, [&] { return locks.acquire(3, ROW2, LockMode::X, LONG); });
+    ASSERT_TRUE(locks.acquire(2, ROW2, LockMode::S, LONG).isOk());
+    while (locks.waits().empty()) std::this_thread::yield();
+    EXPECT_FALSE(locks.heldExclusivelyByOther(1, ROW2));
+    locks.releaseAll(2);
+    EXPECT_TRUE(waiting.get().isOk());
+    EXPECT_TRUE(locks.heldExclusivelyByOther(1, ROW2));
+}
+
+TEST(LockManagerTest, SlotsExclusivelyHeldByOthersIsPerPageAndPerTable) {
+    LockManager locks;
+    for (TransactionId id : {1, 2}) {
+        ASSERT_TRUE(locks.acquire(id, TABLE, LockMode::IX, LONG).isOk());
+        ASSERT_TRUE(locks.acquire(id, Resource::tableLock(2), LockMode::IX, LONG).isOk());
+    }
+    ASSERT_TRUE(locks.acquire(1, Resource::row(1, 2, 0), LockMode::X, LONG).isOk());
+    ASSERT_TRUE(locks.acquire(1, Resource::row(1, 2, 7), LockMode::X, LONG).isOk());
+    ASSERT_TRUE(locks.acquire(1, Resource::row(1, 2, 9), LockMode::S, LONG).isOk());
+    ASSERT_TRUE(locks.acquire(1, Resource::row(1, 3, 1), LockMode::X, LONG).isOk()); // other page
+    ASSERT_TRUE(locks.acquire(1, Resource::row(2, 2, 2), LockMode::X, LONG).isOk()); // other table
+    ASSERT_TRUE(locks.acquire(2, Resource::row(1, 2, 5), LockMode::X, LONG).isOk());
+
+    EXPECT_EQ(locks.slotsExclusivelyHeldByOthers(2, 1, 2), (std::set<uint16_t>{0, 7}));
+    EXPECT_EQ(locks.slotsExclusivelyHeldByOthers(1, 1, 2), (std::set<uint16_t>{5}));
+    EXPECT_EQ(locks.slotsExclusivelyHeldByOthers(2, 1, 3), (std::set<uint16_t>{1}));
+    EXPECT_TRUE(locks.slotsExclusivelyHeldByOthers(2, 1, 4).empty());
+    EXPECT_TRUE(locks.slotsExclusivelyHeldByOthers(2, 9, 2).empty());
+}
+
+TEST(LockManagerTest, ReleaseRowFreesOneLockAndWakesWaiters) {
+    LockManager locks;
+    ASSERT_TRUE(locks.acquire(1, TABLE, LockMode::IX, LONG).isOk());
+    ASSERT_TRUE(locks.acquire(2, TABLE, LockMode::IX, LONG).isOk());
+    ASSERT_TRUE(locks.acquire(1, ROW1, LockMode::S, LONG).isOk());
+    ASSERT_TRUE(locks.acquire(1, ROW2, LockMode::S, LONG).isOk());
+
+    auto writer = std::async(std::launch::async, [&] { return locks.acquire(2, ROW1, LockMode::X, LONG); });
+    while (locks.waits().empty()) std::this_thread::yield();
+
+    EXPECT_TRUE(locks.releaseRow(1, ROW1));
+    EXPECT_TRUE(writer.get().isOk());
+    EXPECT_EQ(locks.heldMode(2, ROW1), LockMode::X);
+    EXPECT_FALSE(locks.heldMode(1, ROW1).has_value());
+    EXPECT_EQ(locks.heldMode(1, ROW2), LockMode::S); // the other row is untouched
+    EXPECT_EQ(locks.lockCount(1), 2u);               // table + ROW2
+}
+
+TEST(LockManagerTest, ReleaseRowRefusesWhatItShouldNotRelease) {
+    LockManager locks;
+    ASSERT_TRUE(locks.acquire(1, TABLE, LockMode::IX, LONG).isOk());
+    ASSERT_TRUE(locks.acquire(1, ROW1, LockMode::S, LONG).isOk());
+    EXPECT_FALSE(locks.releaseRow(2, ROW1));   // not the holder
+    EXPECT_FALSE(locks.releaseRow(1, ROW2));   // never held
+    EXPECT_FALSE(locks.releaseRow(1, TABLE));  // only rows may be released early
+    EXPECT_EQ(locks.heldMode(1, TABLE), LockMode::IX);
+    EXPECT_EQ(locks.heldMode(1, ROW1), LockMode::S);
+    EXPECT_TRUE(locks.releaseRow(1, ROW1));
+    EXPECT_FALSE(locks.releaseRow(1, ROW1));   // already gone
+    EXPECT_EQ(locks.lockCount(1), 1u);
+}
+
+class LatchDisciplineTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        storage::latch_tracker::abortOnViolation() = false;
+        storage::latch_tracker::violationCount()   = 0;
+    }
+    void TearDown() override {
+        while (storage::latch_tracker::latchesHeld() > 0) storage::latch_tracker::latchReleased();
+#ifndef NDEBUG
+        storage::latch_tracker::abortOnViolation() = true;
+#endif
+    }
+};
+
+TEST_F(LatchDisciplineTest, BlockingAcquireWhileLatchedIsFlaggedButTryAcquireIsNot) {
+    LockManager locks;
+    ASSERT_TRUE(locks.acquire(1, TABLE, LockMode::IX, LONG).isOk());
+
+    storage::latch_tracker::latchAcquired(); // stands in for a held page guard
+    EXPECT_TRUE(locks.tryAcquire(1, ROW1, LockMode::X));
+    (void)locks.heldMode(1, ROW1);
+    (void)locks.slotsExclusivelyHeldByOthers(1, 1, 2);
+    EXPECT_EQ(storage::latch_tracker::violationCount().load(), 0u);
+
+    (void)locks.acquire(1, ROW2, LockMode::X, SHORT);
+    EXPECT_EQ(storage::latch_tracker::violationCount().load(), 1u);
+
+    storage::latch_tracker::latchReleased();
+    EXPECT_TRUE(locks.acquire(1, Resource::row(1, 2, 5), LockMode::X, SHORT).isOk());
+    EXPECT_EQ(storage::latch_tracker::violationCount().load(), 1u);
 }
 
 } // namespace

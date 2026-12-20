@@ -3,7 +3,10 @@
 
 #include "access_method/heap/heap_page.h"
 
+#include <algorithm>
 #include <cstring>
+#include <optional>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -348,6 +351,128 @@ Result<void> TableHeap::deleteRow(RID rid, transaction::Transaction* txn) {
 
 TableIterator TableHeap::begin(transaction::Transaction* txn) const {
     return TableIterator(bpm_, &schema_, first_page_id_, header_page_id_, txn);
+}
+
+Result<LogicalPageId> TableHeap::beginScan(transaction::Transaction* txn,
+                                           transaction::LockMode      mode) const {
+    if (txn) {
+        auto table = txn->lock(transaction::Resource::tableLock(header_page_id_),
+                               mode == transaction::LockMode::X ? transaction::LockMode::IX
+                                                                : transaction::LockMode::IS);
+        if (table.isErr()) return Result<LogicalPageId>::err(table.error());
+    }
+    return Result<LogicalPageId>::ok(first_page_id_);
+}
+
+Result<std::optional<Row>> TableHeap::readSlot(const Page& page, uint16_t slot) const {
+    if (slot >= heap_page::slotCount(page)) return Result<std::optional<Row>>::ok(std::nullopt);
+    const heap_page::SlotEntry entry = heap_page::slotAt(page, slot);
+    if (entry.isDeleted()) return Result<std::optional<Row>>::ok(std::nullopt);
+    std::vector<std::byte> buffer(entry.actualLength());
+    if (!heap_page::readRecord(page, slot, buffer.data(), entry.actualLength()))
+        return Result<std::optional<Row>>::ok(std::nullopt);
+    auto row = Row::deserialize(schema_, buffer.data());
+    if (row.isErr()) return Result<std::optional<Row>>::err(row.error());
+    return Result<std::optional<Row>>::ok(row.take());
+}
+
+Result<ScanPageResult> TableHeap::scanPage(LogicalPageId page_id, transaction::Transaction* txn,
+                                           const ScanSpec& spec) const {
+    using transaction::Resource;
+    using Rows = std::vector<ScannedRow>;
+    auto fail = [](const Error& error) { return Result<ScanPageResult>::err(error); };
+    auto matches = [&](const Row& row) -> Result<bool> {
+        return spec.predicate ? spec.predicate(row) : Result<bool>::ok(true);
+    };
+    auto rowResource = [&](uint16_t slot) { return Resource::row(header_page_id_, page_id, slot); };
+
+    ScanPageResult result;
+    std::vector<uint16_t>  must_wait; // foreign X, lock busy, or needs a re-check after locking
+    std::vector<ScannedRow> candidates; // not-cheap predicate: copies awaiting evaluation
+
+    // ── Phase 1: under the shared latch. Non-blocking lock calls only. ────────
+    {
+        auto guard_result = bpm_->fetchRead(page_id);
+        if (guard_result.isErr()) return fail(guard_result.error());
+        auto guard = guard_result.take();
+        result.next_page_id = heap_page::nextPageId(guard.page());
+        const uint16_t count = heap_page::slotCount(guard.page());
+
+        // Taken AFTER the latch: a writer that locks a slot later cannot modify the page
+        // until we let go of it, so this snapshot stays accurate for as long as we look.
+        std::set<uint16_t> foreign;
+        if (txn) foreign = txn->locks.slotsExclusivelyHeldByOthers(txn->id, header_page_id_, page_id);
+
+        for (uint16_t slot = 0; slot < count; ++slot) {
+            if (foreign.contains(slot)) { must_wait.push_back(slot); continue; }
+            auto row = readSlot(guard.page(), slot);
+            if (row.isErr()) return fail(row.error());
+            if (!row.value()) continue; // tombstone, and nobody else's uncommitted delete
+
+            if (!spec.cheap_predicate) {
+                candidates.push_back({slot, RID{page_id, slot}, std::move(*row.value())});
+                continue;
+            }
+            auto matched = matches(*row.value());
+            if (matched.isErr()) return fail(matched.error());
+            if (!matched.value()) continue; // no lock taken
+
+            if (!txn || txn->locks.tryAcquire(txn->id, rowResource(slot), spec.lock_mode)) {
+                result.rows.push_back({slot, RID{page_id, slot}, std::move(*row.value())});
+            } else {
+                must_wait.push_back(slot);
+            }
+        }
+    }
+
+    // ── Not-cheap predicates run here, with no latch held. ────────────────────
+    for (auto& candidate : candidates) {
+        auto matched = matches(candidate.row);
+        if (matched.isErr()) return fail(matched.error());
+        if (!matched.value()) continue;
+        if (!txn) result.rows.push_back(std::move(candidate));
+        else must_wait.push_back(candidate.slot); // must lock, then re-read and re-check
+    }
+    std::sort(must_wait.begin(), must_wait.end());
+
+    // ── Phase 2: block for the lock with NO latch held, then re-check. ────────
+    for (uint16_t slot : must_wait) {
+        // Remember what we held before: only a lock this scan newly took may be given back.
+        const bool held_before = txn->locks.heldMode(txn->id, rowResource(slot)).has_value();
+        auto locked = txn->lock(rowResource(slot), spec.lock_mode);
+        if (locked.isErr()) return fail(locked.error());
+
+        std::optional<Row> row;
+        bool               keep = false;
+        {
+            auto guard_result = bpm_->fetchRead(page_id);
+            if (guard_result.isErr()) return fail(guard_result.error());
+            auto guard = guard_result.take();
+            auto read  = readSlot(guard.page(), slot);
+            if (read.isErr()) return fail(read.error());
+            row = read.take();
+            if (row && spec.cheap_predicate) {
+                auto matched = matches(*row);
+                if (matched.isErr()) return fail(matched.error());
+                keep = matched.value();
+            }
+        } // the lock now pins the row, so the value cannot change under us from here on
+        if (row && !spec.cheap_predicate) {
+            auto matched = matches(*row);
+            if (matched.isErr()) return fail(matched.error());
+            keep = matched.value();
+        }
+
+        if (keep) {
+            result.rows.push_back({slot, RID{page_id, slot}, std::move(*row)});
+        } else if (!held_before) {
+            txn->locks.releaseRow(txn->id, rowResource(slot)); // never returned to the user
+        }
+    }
+
+    std::sort(result.rows.begin(), result.rows.end(),
+              [](const ScannedRow& a, const ScannedRow& b) { return a.slot < b.slot; });
+    return Result<ScanPageResult>::ok(std::move(result));
 }
 
 Result<void> TableHeap::lockRow(transaction::Transaction* txn, RID rid, bool write) {

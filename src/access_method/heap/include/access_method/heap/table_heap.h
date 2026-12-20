@@ -8,7 +8,37 @@
 #include "storage/buffer_pool/buffer_pool_manager.h"
 #include "transaction/transaction.h"
 
+#include <functional>
+#include <vector>
+
 namespace access_method {
+
+// What a predicate-aware page scan is asked to do (see TableHeap::scanPage).
+struct ScanSpec {
+    // Empty means "every row matches". An evaluation error aborts the scan with that error; it
+    // is never read as "no match".
+    std::function<storage::Result<bool>(const Row&)> predicate;
+
+    // True if `predicate` is cheap, pure and cannot block (no IO, subquery or user code), so
+    // it may run while the page latch is held. If false, scanPage copies each candidate row
+    // out, releases the latch, evaluates, and then locks and re-checks.
+    bool cheap_predicate = true;
+
+    // Commit-duration lock taken on every row that is returned: S for a read, X when the rows
+    // are about to be written (UPDATE/DELETE), so there is never an S -> X upgrade.
+    transaction::LockMode lock_mode = transaction::LockMode::S;
+};
+
+struct ScannedRow {
+    uint16_t slot = 0;
+    RID      rid;
+    Row      row;
+};
+
+struct ScanPageResult {
+    std::vector<ScannedRow> rows; // in slot order
+    storage::LogicalPageId  next_page_id = storage::INVALID_LOGICAL_PAGE_ID;
+};
 
 // A heap-organized table: an unordered, singly-linked chain of fixed-size
 // slotted data pages (see heap_page.h), preceded by one header page holding
@@ -80,6 +110,60 @@ public:
     // A cursor over every live row, in page-chain order.
     TableIterator begin(transaction::Transaction* txn = nullptr) const;
 
+    // ── Predicate-aware sequential scan ───────────────────────────────────────
+    //
+    // Call beginScan() once, then scanPage() on the returned page id and on each
+    // ScanPageResult::next_page_id until it is INVALID_LOGICAL_PAGE_ID.
+    //
+    // beginScan() takes the table lock (IS, or IX when spec.lock_mode is X) -- blocking, no
+    // latch held -- and returns the first data page. With no transaction it takes nothing.
+    storage::Result<storage::LogicalPageId> beginScan(transaction::Transaction* txn,
+                                                      transaction::LockMode     mode) const;
+
+    // Returns the rows of one page that satisfy spec.predicate. Under a transaction each
+    // returned row is locked (spec.lock_mode) until the transaction ends; rows that do not
+    // match are not locked long term. Without a transaction nothing is locked.
+    //
+    // THE PROBLEM. Evaluating a predicate is a read. Peeking at a row another transaction has
+    // written but not committed can expose a dirty value: if T2 turns matching row R into a
+    // non-matching one and has not committed, skipping R would lose a committed row should T2
+    // abort (and the mirror image for a non-matching row turned matching). So the scan never
+    // acts on a value written by another uncommitted transaction.
+    //
+    // THE ALGORITHM, per page.
+    //   1. Latch the page (shared). Then, still under the latch, ask the lock manager once
+    //      which slots of this page another transaction holds X on. Writers take the row X lock
+    //      BEFORE latching the page exclusively, so a slot with a foreign X lock may hold an
+    //      uncommitted value, and a slot without one holds a committed value (or our own) that
+    //      cannot change while we keep the latch. Tombstones count too: a tombstone with a
+    //      foreign X lock is an uncommitted DELETE that may yet roll back.
+    //   2. For each slot: foreign X -> remember it in must_wait, do not look at it. Tombstone ->
+    //      skip. Predicate false -> skip, no lock. Predicate true -> tryAcquire the row lock:
+    //      success -> copy the row out; failure (a reader/writer holds it, or a writer is
+    //      queued ahead) -> must_wait. Only non-blocking lock calls happen under the latch.
+    //   3. Unlatch. For each must_wait slot, in RID order (a stable order reduces deadlocks):
+    //      blocking lock with NO latch held, re-latch, RE-READ the slot (it may have been
+    //      updated, deleted, or vacated and reused) and RE-EVALUATE the predicate. Still live
+    //      and matching: keep the lock and emit. Otherwise the row is not part of the result
+    //      and its lock is released early -- but only if this scan is what took it. A lock the
+    //      transaction already held (from an earlier statement) is never given up, and a
+    //      lock that was upgraded S -> X is kept, as strict 2PL requires.
+    //   If the predicate is not cheap (spec.cheap_predicate == false) it is never run under the
+    //   latch: candidate rows are copied out, the latch is released, the predicate is run, and
+    //   every match is then locked and re-checked as in step 3, because the row may have
+    //   changed once the latch went away.
+    //
+    // ISOLATION. Locks on returned rows are held to commit/abort (strict 2PL), so those rows
+    // are repeatable. Rows that do not match are NOT locked, so another transaction may later
+    // update one into matching; re-running the same scan in the same transaction can then
+    // return additional rows. ANSI REPEATABLE READ permits such phantoms and this is a
+    // deliberate trade for less lock-manager work and less blocking. Inserts were never
+    // blocked by row locks, so insert phantoms already existed. Because every page and tuple
+    // is still read, this does NOT reduce IO.
+    storage::Result<ScanPageResult> scanPage(storage::LogicalPageId page_id,
+                                             transaction::Transaction* txn,
+                                             const ScanSpec&            spec) const;
+
     static storage::Result<void> applyUndo(storage::BufferPoolManager& bpm,
                                            const transaction::UndoRecord& record);
 
@@ -92,6 +176,8 @@ private:
     // updates the header page and last_page_id_ to point at it.
     storage::Result<void> appendNewDataPage();
     storage::Result<void> lockRow(transaction::Transaction* txn, RID rid, bool write);
+    // The live row at `slot`, or nullopt if the slot is out of range or tombstoned.
+    storage::Result<std::optional<Row>> readSlot(const storage::Page& page, uint16_t slot) const;
     storage::Result<void> recordBefore(transaction::Transaction* txn, const storage::Page& page,
                                        RID rid, bool inserted = false);
 

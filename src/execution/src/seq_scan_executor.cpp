@@ -28,7 +28,22 @@ Result<void> SeqScanExecutor::init() {
             + "' does not match the schema stored on its header page"));
     }
 
-    iterator_    = heap_->begin(context()->transaction());
+    spec_.lock_mode = plan_->rowLockMode();
+    if (const auto* predicate = plan_->predicate()) {
+        const access_method::Schema& schema = plan_->outputSchema();
+        spec_.cheap_predicate = predicate->isTrivial();
+        spec_.predicate = [predicate, &schema](const access_method::Row& row) {
+            return evaluatePredicate(*predicate, row, schema);
+        };
+    }
+
+    auto first = heap_->beginScan(context()->transaction(), spec_.lock_mode);
+    if (first.isErr()) {
+        return Result<void>::err(first.error());
+    }
+    next_page_  = first.value();
+    buffer_.clear();
+    buffer_pos_ = 0;
     initialized_ = true;
     return Result<void>::ok();
 }
@@ -38,28 +53,24 @@ Result<bool> SeqScanExecutor::next(Tuple* out) {
         return Result<bool>::err(
             Error::executorNotInitialized("SeqScanExecutor::next() called before init()"));
     }
-    while (iterator_.isValid()) {
-        auto row_result = iterator_.row();
-        if (row_result.isErr()) {
-            return Result<bool>::err(row_result.error());
+    while (buffer_pos_ >= buffer_.size()) {
+        if (next_page_ == storage::INVALID_LOGICAL_PAGE_ID) {
+            return Result<bool>::ok(false);
         }
-
-        out->rid = iterator_.rid();
-        out->row = row_result.take();
-        iterator_.next();
-
-        if (const auto* predicate = plan_->predicate()) {
-            auto matched = evaluatePredicate(*predicate, out->row, plan_->outputSchema());
-            if (matched.isErr()) {
-                return Result<bool>::err(matched.error());
-            }
-            if (!matched.value()) {
-                continue;
-            }
+        auto page = heap_->scanPage(next_page_, context()->transaction(), spec_);
+        if (page.isErr()) {
+            return Result<bool>::err(page.error());
         }
-        return Result<bool>::ok(true);
+        auto scanned = page.take();
+        next_page_   = scanned.next_page_id;
+        buffer_      = std::move(scanned.rows);
+        buffer_pos_  = 0;
     }
-    return Result<bool>::ok(false);
+
+    auto& row = buffer_[buffer_pos_++];
+    out->rid  = row.rid;
+    out->row  = std::move(row.row);
+    return Result<bool>::ok(true);
 }
 
 } // namespace execution

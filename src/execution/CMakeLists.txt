@@ -21,6 +21,10 @@ add_library(execution STATIC
     src/insert_plan_node.cpp
     src/update_plan_node.cpp
     src/delete_plan_node.cpp
+    src/nested_loop_join_plan_node.cpp
+    src/sort_plan_node.cpp
+    src/group_by_plan_node.cpp
+    src/create_table_plan_node.cpp
     src/execution_context.cpp
     src/seq_scan_executor.cpp
     src/filter_executor.cpp
@@ -28,6 +32,11 @@ add_library(execution STATIC
     src/insert_executor.cpp
     src/update_executor.cpp
     src/delete_executor.cpp
+    src/nested_loop_join_executor.cpp
+    src/run_file.cpp
+    src/sort_executor.cpp
+    src/group_by_executor.cpp
+    src/create_table_executor.cpp
     src/executor_factory.cpp
     src/execution_engine.cpp
 )

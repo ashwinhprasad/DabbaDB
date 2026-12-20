@@ -21,6 +21,10 @@ public:
         evaluate(const access_method::Row&    row,
                  const access_method::Schema& schema) const override;
 
+    AbstractExpression::Ref clone() const override {
+        return AbstractExpression::Ref(new ConstantExpression(value_, type_, length_));
+    }
+
     access_method::ColumnType returnType()   const override { return type_; }
     uint32_t                  returnLength() const override { return length_; }
 

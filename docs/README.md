@@ -13,6 +13,7 @@ docs/
 ├── index.md                    # main documentation index (start here)
 ├── architecture.md             # overall system architecture
 ├── installation.md             # build instructions
+├── server-and-client.md        # dabbadb serve / connect, dabbadb-web
 ├── running-tests.md            # test suite usage
 ├── storage/                    # storage engine documentation
 │   ├── README.md

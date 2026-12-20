@@ -28,6 +28,11 @@ public:
         evaluate(const access_method::Row&    row,
                  const access_method::Schema& schema) const override;
 
+    AbstractExpression::Ref clone() const override {
+        return AbstractExpression::Ref(
+            new LogicExpression(type_, left_->clone(), right_ ? right_->clone() : nullptr));
+    }
+
     access_method::ColumnType returnType() const override {
         return access_method::ColumnType::BOOLEAN;
     }

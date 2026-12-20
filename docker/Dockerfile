@@ -14,6 +14,13 @@ RUN apt-get update && apt-get install -y \
     git \
     curl \
     gdb \
+    pkg-config \
+    libgrpc++-dev \
+    libprotobuf-dev \
+    protobuf-compiler-grpc \
+    libreadline-dev \
+    libcpp-httplib-dev \
+    nlohmann-json3-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Conan in an isolated venv to avoid PEP 668 issues

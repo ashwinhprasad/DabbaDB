@@ -49,7 +49,7 @@ There is no way to recover the data through the public API.
 ## Impact
 
 1. **Nothing survives a process restart.** All user tables and both catalog tables
-   (`pg_tables`, `pg_columns`) live in named files. After a reopen, `resolve()`
+   (`dabbadb_tables`, `dabbadb_columns`) live in named files. After a reopen, `resolve()`
    returns the wrong path for all of them.
 2. **A reopen followed by any `allocateInFile()` silently corrupts existing
    tables.** See [Defect 2](#defect-2-next_file_id_-is-not-persisted-either)

@@ -135,7 +135,7 @@ and takes `heap->begin()`. `next()` reads the current row, records
 `TableIterator`, not here.
 
 The schema cross-check is worth its two lines: the plan's schema came from
-`pg_columns`, the heap's came from the table's own header page. They are written
+`dabbadb_columns`, the heap's came from the table's own header page. They are written
 at different times by different code paths, so a disagreement means the catalog
 and the table have drifted apart and every column index in the plan is suspect.
 That fails with `CatalogCorrupted`.
@@ -176,6 +176,62 @@ the filter's column indices then refer to the projected columns.
 The output RID is reset to its invalid sentinel; see
 [Tuples and RIDs](#tuples-and-rids).
 
+### NestedLoopJoinExecutor
+
+Block nested loop join. It buffers up to `blockSize()` left tuples, scans the right
+child once against the whole block, then loads the next block and rewinds the right
+child with `init()`. The right child is scanned `ceil(|left| / block_size)` times
+instead of once per left tuple. A "block" is a tuple count, since executors never
+see buffer-pool pages.
+
+Each pair is concatenated into one row, evaluated against the join's output schema,
+and emitted if the predicate is true (always, with no predicate). Predicate errors
+propagate, as in `FilterExecutor`. An empty left child never scans the right.
+
+Output order is not specified: within a block it is grouped by right tuple. The
+output RID is cleared.
+
+### SortExecutor
+
+External merge sort, and the first **pipeline-breaking** executor: it cannot emit
+a tuple until it has consumed its whole child. `init()` only rewinds the child;
+the sort runs lazily inside the first `next()`:
+
+1. **Run generation** -- pull `runSize()` tuples, stable-sort them in memory, write
+   them to a temp file as one sorted run. Repeat until the child is exhausted.
+2. **K-way merge** -- while more than one run remains, merge groups of
+   `mergeFanIn()` runs into one with a min-heap. Ties go to the earlier run, so the
+   sort is stable. Input runs are deleted as soon as they are merged.
+3. **Output buffer** -- the surviving run file *is* the sorted output, held on disk.
+   `next()` serves tuples from an in-memory batch of `runSize()` tuples and refills
+   it from the file when it runs out.
+
+An empty input creates no files. Sort keys are expressions evaluated against the
+child's schema; a comparison error (e.g. mixed-category keys) cannot be returned
+from a `std::sort` comparator, so it is parked and surfaced right after the sort.
+The RID is preserved through the run files.
+
+**Cleanup.** Every temp file is owned by a `TempFile` (RAII, `run_file.h`).
+Files are removed when the output file has been read to its end, when `next()`
+returns `false`, when `next()` fails, on `init()` (rewind), and in the destructor
+(a parent that stops pulling early). Run files live in `ExecutionContext::tempDir()`
+(`<data_dir>/tmp` for a `Database`, wiped when the database opens, which removes
+leftovers from a crash). They bypass the buffer pool and page directory on purpose:
+spill traffic would evict table pages.
+
+### GroupByExecutor
+
+Runs a `GroupByPlanNode`, which is `GroupBy(Sort(child))`: the sort delivers the tuples
+ordered by the key columns, so each group is one run of equal keys. The executor keeps
+one accumulator per aggregate, and emits a row (keys, then aggregates) whenever the key
+changes and once more at the end. Memory use is one group, whatever the input size,
+because `SortExecutor` does the spilling.
+
+With no keys there is no sort: the whole input is one group and exactly one row is
+produced. If that input is empty, `COUNT`s give 0; any other aggregate has no value to
+return and the executor fails with `InvalidRow`. With keys, an empty input gives no
+rows. The output RID is cleared. Keys are compared with `compareValues`.
+
 ## The write-path executors
 
 All three share one shape: `init()` resolves the table and **drains its child
@@ -186,6 +242,15 @@ Emitting a count row rather than exposing a plain counter keeps DML inside the
 same `next()` contract as everything else, so `ExecutionEngine::execute()` needs no
 special case, and a later `RETURNING` clause or a projection stacked on top has
 somewhere to attach.
+
+### CreateTableExecutor
+
+Not a read or a write of rows but a DDL step, running on the first `next()`: it
+checks the catalog for the name (`DuplicateTable` if present), calls
+`TableHeap::create`, then `SystemCatalog::registerTable`, and emits one
+`affected_rows` row holding 0. The duplicate check comes first so a failure does not
+allocate pages nothing references. The new `TableHeap` is discarded rather than
+cached: `ExecutionContext` opens the one authoritative heap on first use.
 
 ### InsertExecutor
 
@@ -313,6 +378,7 @@ Callers that need RIDs, or want to stop early, should drive a tree from
 |---|---|
 | `ExecutorNotInitialized` | `next()` called before a successful `init()`. |
 | `TableNotFound` | The plan's table is not registered in the catalog. |
+| `DuplicateTable` | A `CreateTable` names a table that already exists. |
 | `CatalogCorrupted` | A scanned table's header-page schema disagrees with the catalog's. |
 | `TableCorrupted` | A scanned table's header page failed magic/version validation (see [heap.md](../access_method/heap.md)). |
 | `TypeMismatch` | A filter predicate did not evaluate to `BOOLEAN`, or a value could not be coerced to its column's type (see [expressions.md](expressions.md#error-handling)). |
@@ -347,7 +413,7 @@ two of them would each open their own `TableHeap` per table. See
 
 ## Scope and future work
 
-- No joins, aggregates, sort, limit or distinct.
+- No limit or distinct. Sort is external merge sort; its memory budget is a tuple count, not bytes.
 - No index scan; every access path is a full table scan.
 - No `INSERT ... ON CONFLICT`, no `RETURNING`.
 - Row-at-a-time only — no vectorization or batching.

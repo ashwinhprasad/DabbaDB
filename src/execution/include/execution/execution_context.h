@@ -8,6 +8,9 @@
 #include "storage/common/result.h"
 #include "storage/page_directory/page_directory.h"
 
+#include <cstdint>
+#include <filesystem>
+#include <string>
 #include <unordered_map>
 
 namespace execution {
@@ -34,7 +37,11 @@ namespace execution {
 // THREAD SAFETY: none. One ExecutionContext per thread, per query.
 class ExecutionContext {
 public:
-    ExecutionContext(storage::BufferPoolManager& buffer_pool, catalog::SystemCatalog& catalog);
+    // `temp_dir` is where pipeline-breaking operators (SortExecutor) spill. It is
+    // created on first use. The default is a per-process directory under the system
+    // temp path, so a context built without one still works.
+    ExecutionContext(storage::BufferPoolManager& buffer_pool, catalog::SystemCatalog& catalog,
+                     std::filesystem::path temp_dir = {});
 
     // Non-copyable and non-movable: raw pointers into heaps_ escape to executors.
     ExecutionContext(const ExecutionContext&)            = delete;
@@ -51,9 +58,19 @@ public:
     // InvalidLogicalPageId, and so on.
     storage::Result<access_method::TableHeap*> tableHeap(const TableRef& table_ref);
 
+    const std::filesystem::path& tempDir() const { return temp_dir_; }
+
+    // A fresh, unused file path inside tempDir(), creating the directory if needed.
+    // The counter makes every path unique for this context's lifetime, so several
+    // spilling operators in one query never collide. The caller owns the file and
+    // must delete it.
+    storage::Result<std::filesystem::path> newTempPath(const std::string& prefix);
+
 private:
     storage::BufferPoolManager& buffer_pool_;
     catalog::SystemCatalog&     catalog_;
+    std::filesystem::path       temp_dir_;
+    uint64_t                    next_temp_id_ = 0;
 
     // Keyed by table_id -- the header page id, which is a table's true identity.
     std::unordered_map<storage::LogicalPageId, access_method::TableHeap> heaps_;

@@ -16,7 +16,7 @@ Result<void> SeqScanExecutor::init() {
     }
     heap_ = heap_result.take();
 
-    // The plan's schema came from pg_columns; the heap's came from the table's
+    // The plan's schema came from dabbadb_columns; the heap's came from the table's
     // own header page. They are written at different times by different code
     // paths, so a disagreement means the catalog and the table have drifted apart
     // and every column index in this plan is suspect.

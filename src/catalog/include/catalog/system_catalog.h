@@ -32,23 +32,23 @@ struct TableInfo {
     std::vector<ColumnInfo> columns;   // sorted by ordinal (declaration) order
 };
 
-// The system catalog: two heap tables (pg_tables, pg_columns) recording every
+// The system catalog: two heap tables (dabbadb_tables, dabbadb_columns) recording every
 // other table's name, backing file, and schema. It does not create table
 // files itself — callers create a table's TableHeap directly, then call
 // registerTable() to make it discoverable.
 //
-// pg_tables and pg_columns are themselves ordinary TableHeaps, living in the
+// dabbadb_tables and dabbadb_columns are themselves ordinary TableHeaps, living in the
 // shared file SYSTEM_CATALOG_FILE_NAME at fixed, well-known header page ids
 // (see system_catalog.cpp). This solves the same bootstrap problem a
 // catalog-of-catalogs would otherwise have: there is nowhere to look up where
-// pg_tables lives except a convention fixed at compile time.
+// dabbadb_tables lives except a convention fixed at compile time.
 class SystemCatalog {
 public:
     // An invalid sentinel, required so Result<SystemCatalog> can
     // value-initialize (see TableHeap for the same pattern).
     SystemCatalog() = default;
 
-    // Creates pg_tables and pg_columns on a brand-new, empty database. Fails
+    // Creates dabbadb_tables and dabbadb_columns on a brand-new, empty database. Fails
     // with CatalogCorrupted if page_directory.pageCount() != 0 — bootstrap()
     // must be the very first thing done against a fresh PageDirectory, since
     // it relies on landing on fixed logical page ids.
@@ -68,6 +68,11 @@ public:
                                          storage::LogicalPageId        table_id,
                                          const access_method::Schema& schema);
 
+    // The catalog's own two tables (dabbadb_tables, dabbadb_columns) described like any other
+    // table. They are never registered in dabbadb_tables, so listTables() does not return
+    // them; this is the only place their ids, file and columns are reported.
+    static std::vector<TableInfo> systemTables();
+
     // Every registered table's name, in catalog scan order.
     storage::Result<std::vector<std::string>> listTables();
 
@@ -76,10 +81,10 @@ public:
     storage::Result<TableInfo> getTableInfo(const std::string& table_name);
 
 private:
-    SystemCatalog(access_method::TableHeap pg_tables, access_method::TableHeap pg_columns);
+    SystemCatalog(access_method::TableHeap dabbadb_tables, access_method::TableHeap dabbadb_columns);
 
-    access_method::TableHeap pg_tables_;
-    access_method::TableHeap pg_columns_;
+    access_method::TableHeap dabbadb_tables_;
+    access_method::TableHeap dabbadb_columns_;
 };
 
 } // namespace catalog

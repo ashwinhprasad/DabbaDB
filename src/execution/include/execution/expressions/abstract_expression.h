@@ -42,6 +42,10 @@ public:
     // Column::length's contract.
     virtual uint32_t returnLength() const { return 0; }
 
+    // A deep copy. A plan that needs the same expression in two nodes (GroupByPlanNode
+    // sorts on the keys it then groups by) clones it rather than sharing ownership.
+    virtual Ref clone() const = 0;
+
 protected:
     AbstractExpression() = default;
 };

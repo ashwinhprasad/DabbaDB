@@ -12,6 +12,9 @@ documentation.
   container
 - [Running Tests](running-tests.md) — using `ctest` and individual test binaries
 - [Debugging](DEBUGGING.md) — GDB via VSCode and `DLOG` debug logging
+- [Server and client](server-and-client.md) — `dabbadb serve` / `dabbadb connect` / `dabbadb-web`:
+  the gRPC server, the SQL prompt and the web UI (query page, catalog page)
+- [Playground](playground.md) — optional web UI for building and running query plans
 
 ### Architecture
 
@@ -49,8 +52,15 @@ Name → table lookup, sitting above the access methods.
 
 - **[Catalog Overview](catalog/README.md)** — how the catalog reuses the heap
   access method for its own bookkeeping
-- [System Catalog](catalog/system-catalog.md) — `pg_tables`/`pg_columns`
+- [System Catalog](catalog/system-catalog.md) — `dabbadb_tables`/`dabbadb_columns`
   schemas, the bootstrap invariant, `registerTable`/`listTables`/`getTableInfo`
+
+### Planning
+
+Turning parsed SQL into a typed, name-resolved logical plan.
+
+- **[Planner](planner/README.md)** — the binder (semantic resolution against the
+  catalog) and the logical planner; why the binder comes first
 
 ### Query Execution
 

@@ -1,14 +1,35 @@
 // src/execution/src/execution_context.cpp
 #include "execution/execution_context.h"
 
+#include <unistd.h>
+
+#include <system_error>
+
 namespace execution {
 
 using access_method::TableHeap;
 using storage::Result;
 
 ExecutionContext::ExecutionContext(storage::BufferPoolManager& buffer_pool,
-                                   catalog::SystemCatalog&     catalog)
-    : buffer_pool_(buffer_pool), catalog_(catalog) {}
+                                   catalog::SystemCatalog&     catalog,
+                                   std::filesystem::path       temp_dir)
+    : buffer_pool_(buffer_pool), catalog_(catalog), temp_dir_(std::move(temp_dir)) {
+    if (temp_dir_.empty()) {
+        temp_dir_ = std::filesystem::temp_directory_path()
+                    / ("dabbadb_tmp_" + std::to_string(::getpid()));
+    }
+}
+
+Result<std::filesystem::path> ExecutionContext::newTempPath(const std::string& prefix) {
+    std::error_code ec;
+    std::filesystem::create_directories(temp_dir_, ec);
+    if (ec) {
+        return Result<std::filesystem::path>::err(storage::Error::fileOpenFailed(
+            "Cannot create " + temp_dir_.string() + ": " + ec.message()));
+    }
+    return Result<std::filesystem::path>::ok(
+        temp_dir_ / (prefix + "_" + std::to_string(next_temp_id_++) + ".run"));
+}
 
 Result<TableHeap*> ExecutionContext::tableHeap(const TableRef& table_ref) {
     auto existing = heaps_.find(table_ref.table_id);

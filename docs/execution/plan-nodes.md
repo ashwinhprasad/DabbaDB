@@ -50,7 +50,7 @@ query is rejected, which is why the executors themselves are so short.
 ## AbstractPlanNode
 
 ```cpp
-enum class PlanNodeType { SeqScan, Filter, Project, Insert, Update, Delete };
+enum class PlanNodeType { SeqScan, Filter, Project, Insert, Update, Delete, NestedLoopJoin, CreateTable };
 
 class AbstractPlanNode {
 public:
@@ -87,6 +87,8 @@ Executors hold raw pointers into it, and into the expression trees it owns.
 | `InsertPlanNode` | 0 or 1 | `table()`, `rows()` | one `affected_rows` row |
 | `UpdatePlanNode` | 1 | `table()`, `setClauses()` | one `affected_rows` row |
 | `DeletePlanNode` | 1 | `table()` | one `affected_rows` row |
+| `CreateTablePlanNode` | 0 | `tableName()`, `tableSchema()` | one `affected_rows` row (always 0) |
+| `NestedLoopJoinPlanNode` | 2 | `predicate()`, `blockSize()` | every left/right pair satisfying the predicate, RID cleared |
 
 ### SeqScanPlanNode
 
@@ -129,6 +131,94 @@ const std::vector<AbstractExpression::Ref>& expressions() const;
 
 One alias per expression. Any expression works, not just column references —
 `SELECT 1, balance > 100, balance * 2` is expressible today.
+
+### NestedLoopJoinPlanNode
+
+```cpp
+static storage::Result<access_method::Schema>
+    joinSchema(const access_method::Schema& left, const access_method::Schema& right);
+static storage::Result<AbstractPlanNode::Ref>
+    create(AbstractPlanNode::Ref left, AbstractPlanNode::Ref right,
+           AbstractExpression::Ref predicate, std::size_t block_size = 128);
+```
+
+Inner join only. Child 0 is the outer (left) input, child 1 the inner (right). The
+output schema is the left columns followed by the right columns, and the predicate
+is bound against that combined schema -- call `joinSchema()` first to build it. A
+null predicate is a cross join.
+
+Column names must be unique across both sides; a clash fails with `SchemaInvalid`.
+Put an aliasing `Project` under one side to resolve it (this is also how a
+self-join is written). `PlanInvalid` for a null child or zero block size,
+`TypeMismatch` for a non-`BOOLEAN` predicate. A joined tuple has no RID, so
+Update and Delete reject a join beneath them.
+
+### SortPlanNode
+
+```cpp
+struct SortKey { AbstractExpression::Ref expression; bool ascending = true; };
+static storage::Result<AbstractPlanNode::Ref>
+    create(AbstractPlanNode::Ref child, std::vector<SortKey> keys,
+           std::size_t run_size = 1024, std::size_t merge_fan_in = 8);
+```
+
+Orders the child's tuples by `keys`, first key most significant; the sort is stable.
+The output schema is the child's and RIDs pass through. `run_size` is the number of
+tuples held in memory at once (and the size of each output batch); `merge_fan_in` is
+the number of runs merged per pass. `PlanInvalid` for a null child, no keys, a null
+key, `run_size < 1` or `merge_fan_in < 2`. See `SortExecutor` in
+[executors.md](executors.md).
+
+### GroupByPlanNode
+
+```cpp
+enum class AggregateKind { CountStar, Count, Sum, Min, Max, Avg };
+struct GroupKey      { AbstractExpression::Ref expression; std::string name; };
+struct AggregateSpec { AggregateKind kind; AbstractExpression::Ref argument; std::string name; };
+static storage::Result<AbstractPlanNode::Ref>
+    create(AbstractPlanNode::Ref child, std::vector<GroupKey> keys,
+           std::vector<AggregateSpec> aggregates,
+           std::size_t run_size = 1024, std::size_t merge_fan_in = 8);
+```
+
+Groups the child's tuples by `keys` and computes `aggregates` per group. The output
+schema is one column per key followed by one per aggregate, in ascending key order.
+
+| Aggregate | Output type |
+|---|---|
+| `COUNT(*)`, `COUNT(x)` | `INT64` |
+| `SUM(x)` | `INT64` for an `INT32`/`INT64` argument, `DOUBLE` for a `DOUBLE` one |
+| `AVG(x)` | `DOUBLE` |
+| `MIN(x)`, `MAX(x)` | the argument's own type and length (strings included) |
+
+**It is sort-based and reuses `SortPlanNode`.** When there are keys, `create()` wraps
+the child in a `SortPlanNode` on (clones of) the key expressions, so the tree is
+`GroupBy(Sort(child))`; `run_size` and `merge_fan_in` are handed to that sort. With no
+keys (`SELECT COUNT(*) FROM t`) there is nothing to sort and the child is one group.
+`AbstractExpression` gained a `clone()` for this.
+
+`PlanInvalid` for a null child, no keys and no aggregates, a null expression, a missing
+argument (or one on `COUNT(*)`), `run_size < 1` or `merge_fan_in < 2`; `TypeMismatch`
+for `SUM`/`AVG` of a non-numeric argument; `SchemaInvalid` for clashing output names.
+See `GroupByExecutor` in [executors.md](executors.md).
+
+### CreateTablePlanNode
+
+```cpp
+static storage::Result<AbstractPlanNode::Ref>
+    create(std::string table_name, std::vector<access_method::Column> columns);
+
+const std::string&           tableName()   const;
+const std::string&           fileName()    const;   // "table_" + tableName()
+const access_method::Schema& tableSchema() const;
+```
+
+DDL as a plan. A leaf node; the table itself is created and registered when the
+executor first runs. The name becomes part of a file name, so `create` accepts only
+`[A-Za-z0-9_]`, at most `MAX_TABLE_NAME_LENGTH` (53) characters -- the longest that
+still fits the page directory's file registry once `table_` is prepended. Anything
+else is `PlanInvalid`; a bad column list is `SchemaInvalid`. Whether the name is
+already taken is only known at run time (`DuplicateTable`).
 
 ### InsertPlanNode
 
@@ -216,7 +306,7 @@ when the plan is built, against `SystemCatalog::getTableInfo()` and
 [`Schema::indexOf`](../access_method/schema.md#column-lookup-by-name).
 
 This is not just tidiness. Every `SystemCatalog` lookup is a full sequential scan
-of `pg_tables` plus `pg_columns`; resolving per row, or even per `init()`, would
+of `dabbadb_tables` plus `dabbadb_columns`; resolving per row, or even per `init()`, would
 make a trivial query quadratic in the number of registered tables. `plan_common.h`
 exists to make the one-time resolution explicit:
 
@@ -267,8 +357,9 @@ All fallible operations return a `storage::Result<T>`; nothing throws.
 
 ## Scope and future work
 
-- No join, aggregate, sort, limit or distinct nodes. The `children_` vector and
-  the `PlanNodeType` tag are the two places shaped to absorb them.
+- No limit or distinct nodes (a `GroupByPlanNode` over every column is a distinct).
+  The `children_` vector and the `PlanNodeType` tag are the two places shaped to
+  absorb them.
 - No `EXPLAIN` / plan printer. It is the obvious next forty lines.
 - No plan serialization, and no cost or cardinality estimates.
 - No index-scan node, because there are no indexes.

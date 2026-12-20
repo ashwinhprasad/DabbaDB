@@ -30,6 +30,11 @@ public:
         evaluate(const access_method::Row&    row,
                  const access_method::Schema& schema) const override;
 
+    AbstractExpression::Ref clone() const override {
+        return AbstractExpression::Ref(
+            new ArithmeticExpression(type_, left_->clone(), right_->clone(), return_type_));
+    }
+
     access_method::ColumnType returnType() const override { return return_type_; }
 
     ArithmeticType arithmeticType() const { return type_; }

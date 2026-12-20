@@ -13,7 +13,7 @@ namespace execution {
 // A tag rather than RTTI: buildExecutor() switches on this and static_casts.
 // dynamic_cast would work too, but a closed set of node types is exactly what an
 // enum is for, and the switch makes a forgotten node type a compiler warning.
-enum class PlanNodeType { SeqScan, Filter, Project, Insert, Update, Delete };
+enum class PlanNodeType { SeqScan, Filter, Project, Insert, Update, Delete, NestedLoopJoin, CreateTable, Sort, GroupBy };
 
 // One node of a physical plan: an immutable, re-executable description of one
 // query step. An executor, by contrast, holds a cursor and a page of state; the
@@ -58,6 +58,14 @@ protected:
         if (child != nullptr) {
             children.push_back(std::move(child));
         }
+        return children;
+    }
+
+    // The two-child equivalent, for joins: index 0 is left, index 1 is right.
+    static std::vector<Ref> makeChildren(Ref left, Ref right) {
+        std::vector<Ref> children;
+        children.push_back(std::move(left));
+        children.push_back(std::move(right));
         return children;
     }
 

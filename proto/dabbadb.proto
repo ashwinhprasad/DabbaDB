@@ -1,0 +1,136 @@
+// proto/dabbadb.proto
+//
+// The wire protocol between `dabbadb connect` (or any gRPC client) and `dabbadb serve`.
+syntax = "proto3";
+
+package dabbadb.v1;
+
+service DabbaDB {
+  // Cheap liveness check; also tells the client which server it reached.
+  rpc Ping(PingRequest) returns (PingResponse);
+
+  // Runs exactly one SQL statement. A statement that fails is NOT a gRPC error: it comes
+  // back as ExecuteResponse.error, so a gRPC failure always means a transport problem.
+  rpc Execute(ExecuteRequest) returns (ExecuteResponse);
+
+  // Every table with its columns, for \dt / \d style commands.
+  rpc ListTables(ListTablesRequest) returns (ListTablesResponse);
+}
+
+message PingRequest {}
+
+message PingResponse {
+  string version = 1;
+}
+
+message ExecuteRequest {
+  string sql = 1;
+}
+
+message ExecuteResponse {
+  oneof outcome {
+    ResultSet result = 1;
+    Error     error  = 2;
+  }
+}
+
+enum ColumnType {
+  COLUMN_TYPE_UNSPECIFIED = 0;
+  COLUMN_TYPE_INT32       = 1;
+  COLUMN_TYPE_INT64       = 2;
+  COLUMN_TYPE_DOUBLE      = 3;
+  COLUMN_TYPE_BOOLEAN     = 4;
+  COLUMN_TYPE_CHAR        = 5;
+  COLUMN_TYPE_VARCHAR     = 6;
+}
+
+message Column {
+  string     name   = 1;
+  ColumnType type   = 2;
+  uint32     length = 3;  // CHAR / VARCHAR width; 0 otherwise
+}
+
+// There is no NULL in the engine, so a Value always carries exactly one of these.
+message Value {
+  oneof kind {
+    int32  int32_value  = 1;
+    int64  int64_value  = 2;
+    double double_value = 3;
+    bool   bool_value   = 4;
+    string string_value = 5;
+  }
+}
+
+message Row {
+  repeated Value values = 1;
+}
+
+message ResultSet {
+  // "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE TABLE" or "DROP TABLE".
+  string command_tag = 1;
+
+  // SELECT only: the output columns and the rows.
+  repeated Column columns = 2;
+  repeated Row    rows    = 3;
+
+  // How many rows the query produced. If this is more than rows.size(), the server cut
+  // the response off.
+  uint64 total_rows = 4;
+  bool   truncated  = 5;
+
+  // INSERT / UPDATE / DELETE: how many rows were touched. 0 for everything else.
+  int64 rows_affected = 6;
+
+  double elapsed_ms = 7;
+
+  // Set when the statement ran but something around it went wrong, e.g. the flush to
+  // disk failed afterwards.
+  string warning = 8;
+}
+
+enum Stage {
+  STAGE_UNSPECIFIED = 0;
+  STAGE_PARSE       = 1;  // the SQL is not valid syntax
+  STAGE_BIND        = 2;  // names or types do not check out against the catalog
+  STAGE_PLAN        = 3;  // valid, but the engine cannot turn it into a plan
+  STAGE_EXECUTE     = 4;  // failed while running
+  STAGE_INTERNAL    = 5;  // a bug: an exception escaped the engine
+}
+
+message Error {
+  Stage  stage   = 1;
+  string code    = 2;  // e.g. "TableNotFound"; stable enough to match on
+  string message = 3;
+
+  // Where in the SQL text the problem is, 1-based. Only set when has_position is true.
+  bool   has_position = 4;
+  uint32 line         = 5;
+  uint32 column       = 6;
+}
+
+message ListTablesRequest {}
+
+message TableDescription {
+  string          name    = 1;
+  repeated Column columns = 2;
+
+  // Where the catalog keeps the table: its id (the header page of its heap) and the
+  // backing file. Shown by the web UI's catalog page.
+  int64  table_id  = 3;
+  string file_name = 4;
+}
+
+message ListTablesResponse {
+  oneof outcome {
+    TablesResult tables = 1;
+    Error        error  = 2;
+  }
+}
+
+message TablesResult {
+  repeated TableDescription tables = 1;
+
+  // The catalog's own tables (dabbadb_tables, dabbadb_columns). They are not registered in
+  // dabbadb_tables, so they are never part of `tables`.
+  repeated TableDescription system_tables = 2;
+}

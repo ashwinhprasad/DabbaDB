@@ -17,7 +17,7 @@ that a table exists and what shape it has, but never hands back an open
         getTableInfo         │            │  TableHeap::open, insertRow,
                              ▼            │  updateRow, deleteRow, TableIterator
                       ┌──────────────────────────┐  │
-                      │        catalog            │  │  SystemCatalog (pg_tables, pg_columns)
+                      │        catalog            │  │  SystemCatalog (dabbadb_tables, dabbadb_columns)
                       │  (name -> table lookup)   │  │
                       └────────────┬─────────────┘  │
                                    │ TableHeap::create / open, insertRow, TableIterator
@@ -92,6 +92,8 @@ Every submodule follows the same shape:
 
 ## Dependency rules
 
+- `planner` → `parser`, `catalog` (not `execution`; the future physical planner is
+  the first layer to bridge the two)
 - `execution` → `catalog`, and `execution` → `access_method_heap` directly
 - `access_method_heap` → `access_method_schema` → `storage_common`
 - `access_method_heap` → `storage_buffer_pool` → `storage_page_directory` →
@@ -117,7 +119,7 @@ See [docs/](index.md) for the full documentation index.
 
 **Catalog** ([catalog/README.md](catalog/README.md)):
 
-- [System catalog](catalog/system-catalog.md) — pg_tables/pg_columns,
+- [System catalog](catalog/system-catalog.md) — dabbadb_tables/dabbadb_columns,
   bootstrap invariant, registerTable/listTables/getTableInfo
 
 **Storage engine** ([storage/README.md](storage/README.md)):

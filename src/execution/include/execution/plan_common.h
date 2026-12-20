@@ -14,7 +14,7 @@ namespace execution {
 // ONCE when the plan is built.
 //
 // This matters: every catalog::SystemCatalog lookup is a full sequential scan of
-// pg_tables plus pg_columns. Resolving per row, or even per executor init(),
+// dabbadb_tables plus dabbadb_columns. Resolving per row, or even per executor init(),
 // would make a trivial query quadratic in the number of registered tables.
 struct TableRef {
     storage::LogicalPageId table_id = storage::INVALID_LOGICAL_PAGE_ID;

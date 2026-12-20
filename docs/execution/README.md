@@ -104,7 +104,8 @@ src/execution/
 │   ├── execution_engine.h            # ExecutionEngine
 │   ├── expressions/                  # AbstractExpression + 5 subclasses
 │   ├── plans/                        # AbstractPlanNode + 6 subclasses
-│   └── executors/                    # AbstractExecutor + 6 subclasses
+│   ├── run_file.h                    # TempFile, RunWriter, RunReader (sort spill files)
+│   └── executors/                    # AbstractExecutor + subclasses (incl. SortExecutor)
 └── src/
 ```
 

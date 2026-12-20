@@ -12,9 +12,11 @@
 #include "execution/expressions/comparison_expression.h"
 #include "execution/expressions/constant_expression.h"
 #include "execution/expressions/logic_expression.h"
+#include "execution/plans/create_table_plan_node.h"
 #include "execution/plans/delete_plan_node.h"
 #include "execution/plans/filter_plan_node.h"
 #include "execution/plans/insert_plan_node.h"
+#include "execution/plans/nested_loop_join_plan_node.h"
 #include "execution/plans/project_plan_node.h"
 #include "execution/plans/seq_scan_plan_node.h"
 #include "execution/plans/update_plan_node.h"
@@ -22,6 +24,7 @@
 #include "storage/disk/disk_manager.h"
 #include "storage/page_directory/array_page_directory.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -1647,4 +1650,443 @@ TEST_F(ExecutorTest, UpdatedValuesSurviveAColdBufferPool) {
     for (const auto& tuple : tuples) {
         EXPECT_DOUBLE_EQ(std::get<double>(tuple.row.get(2)), 42.5);
     }
+}
+
+// ─── NestedLoopJoin ──────────────────────────────────────────────────────────
+
+class JoinTest : public ExecutorTest {
+protected:
+    // order_id: INT32, user_id: INT32, amount: DOUBLE
+    static Schema ordersSchema() {
+        auto result = Schema::create({
+            Column{"order_id", ColumnType::INT32,  0},
+            Column{"user_id",  ColumnType::INT32,  0},
+            Column{"amount",   ColumnType::DOUBLE, 0},
+        });
+        EXPECT_TRUE(result.isOk()) << result.error().message;
+        return result.take();
+    }
+
+    // Orders {10, user 1}, {11, user 1}, {12, user 3}, {13, user 9}; the last one
+    // matches no user unless at least ten users are seeded.
+    void createAndSeedOrders() {
+        createTable("orders", "table_orders", ordersSchema());
+        auto heap_result = ctx_->tableHeap(tableRef("orders"));
+        ASSERT_TRUE(heap_result.isOk()) << heap_result.error().message;
+        TableHeap* heap = heap_result.take();
+
+        const int32_t user_ids[] = {1, 1, 3, 9};
+        for (int i = 0; i < 4; ++i) {
+            Row row(std::vector<Value>{int32_t{10 + i}, user_ids[i], 5.0 * (i + 1)});
+            auto insert_result = heap->insertRow(row);
+            ASSERT_TRUE(insert_result.isOk()) << insert_result.error().message;
+        }
+    }
+
+    // users JOIN orders ON users.id = orders.user_id
+    AbstractPlanNode::Ref usersJoinOrders(std::size_t block_size, bool with_predicate = true) {
+        auto left   = scanOf("users");
+        auto right  = scanOf("orders");
+        auto joined = NestedLoopJoinPlanNode::joinSchema(left->outputSchema(),
+                                                         right->outputSchema());
+        EXPECT_TRUE(joined.isOk()) << joined.error().message;
+        const Schema schema = joined.take();
+
+        AbstractExpression::Ref predicate;
+        if (with_predicate) {
+            predicate = cmp(ComparisonType::EQ, col(schema, "id"), col(schema, "user_id"));
+        }
+        auto result = NestedLoopJoinPlanNode::create(std::move(left), std::move(right),
+                                                     std::move(predicate), block_size);
+        EXPECT_TRUE(result.isOk()) << result.error().message;
+        return result.take();
+    }
+
+    // The (user id, order id) pairs of an users-join-orders result, sorted,
+    // because the join does not promise an output order.
+    static std::vector<std::pair<int32_t, int32_t>> pairsOf(const std::vector<Tuple>& tuples) {
+        std::vector<std::pair<int32_t, int32_t>> pairs;
+        for (const auto& tuple : tuples) {
+            pairs.emplace_back(std::get<int32_t>(tuple.row.get(0)),   // users.id
+                               std::get<int32_t>(tuple.row.get(4)));  // orders.order_id
+        }
+        std::sort(pairs.begin(), pairs.end());
+        return pairs;
+    }
+};
+
+TEST_F(JoinTest, OutputSchemaIsTheLeftColumnsThenTheRightColumns) {
+    createUsersTable();
+    createAndSeedOrders();
+
+    auto plan = usersJoinOrders(4);
+    const Schema& schema = plan->outputSchema();
+
+    ASSERT_EQ(schema.columnCount(), 7u);
+    EXPECT_EQ(schema.columns()[0].name, "id");
+    EXPECT_EQ(schema.columns()[3].name, "active");
+    EXPECT_EQ(schema.columns()[4].name, "order_id");
+    EXPECT_EQ(schema.columns()[6].name, "amount");
+}
+
+TEST_F(JoinTest, EquiJoinReturnsOnlyMatchingPairs) {
+    createUsersTable();
+    seedUsers(5);
+    createAndSeedOrders();
+
+    auto plan     = usersJoinOrders(128);
+    auto executor = build(*plan);
+    auto tuples   = collectAll(*executor);
+
+    using Pairs = std::vector<std::pair<int32_t, int32_t>>;
+    EXPECT_EQ(pairsOf(tuples), (Pairs{{1, 10}, {1, 11}, {3, 12}}));
+
+    // Both halves of a joined row are populated from the right tables.
+    for (const auto& tuple : tuples) {
+        ASSERT_EQ(tuple.row.values().size(), 7u);
+        EXPECT_EQ(std::get<int32_t>(tuple.row.get(0)), std::get<int32_t>(tuple.row.get(5)));
+        EXPECT_EQ(tuple.rid.page_id, INVALID_LOGICAL_PAGE_ID);
+    }
+}
+
+TEST_F(JoinTest, TheResultDoesNotDependOnTheBlockSize) {
+    createUsersTable();
+    seedUsers(5);
+    createAndSeedOrders();
+
+    using Pairs = std::vector<std::pair<int32_t, int32_t>>;
+    for (std::size_t block_size : {std::size_t{1}, std::size_t{2}, std::size_t{5},
+                                   std::size_t{6}, std::size_t{1000}}) {
+        auto plan     = usersJoinOrders(block_size);
+        auto executor = build(*plan);
+        EXPECT_EQ(pairsOf(collectAll(*executor)), (Pairs{{1, 10}, {1, 11}, {3, 12}}))
+            << "block size " << block_size;
+    }
+}
+
+TEST_F(JoinTest, WithoutAPredicateItIsACrossJoin) {
+    createUsersTable();
+    seedUsers(3);
+    createAndSeedOrders();
+
+    for (std::size_t block_size : {std::size_t{1}, std::size_t{2}, std::size_t{128}}) {
+        auto plan     = usersJoinOrders(block_size, /*with_predicate=*/false);
+        auto executor = build(*plan);
+        EXPECT_EQ(collectAll(*executor).size(), 12u) << "block size " << block_size;
+    }
+}
+
+TEST_F(JoinTest, ABlockSpanningManyLeftTuplesStillMatchesEveryone) {
+    // 40 users with a block of 7 puts block boundaries mid-table, and user 9
+    // (the last order's owner) lands in a later block than users 1 and 3.
+    createUsersTable();
+    seedUsers(40);
+    createAndSeedOrders();
+
+    using Pairs = std::vector<std::pair<int32_t, int32_t>>;
+    auto plan     = usersJoinOrders(7);
+    auto executor = build(*plan);
+    EXPECT_EQ(pairsOf(collectAll(*executor)),
+              (Pairs{{1, 10}, {1, 11}, {3, 12}, {9, 13}}));
+}
+
+TEST_F(JoinTest, NothingMatchingReturnsNoTuples) {
+    createUsersTable();
+    seedUsers(1); // only user 0; no order belongs to it
+    createAndSeedOrders();
+
+    auto plan     = usersJoinOrders(128);
+    auto executor = build(*plan);
+    EXPECT_TRUE(collectAll(*executor).empty());
+}
+
+TEST_F(JoinTest, AnEmptyLeftTableReturnsNoTuples) {
+    createUsersTable();
+    createAndSeedOrders();
+
+    auto plan     = usersJoinOrders(2, /*with_predicate=*/false);
+    auto executor = build(*plan);
+    EXPECT_TRUE(collectAll(*executor).empty());
+}
+
+TEST_F(JoinTest, AnEmptyRightTableReturnsNoTuples) {
+    createUsersTable();
+    seedUsers(5);
+    createTable("orders", "table_orders", ordersSchema());
+
+    auto plan     = usersJoinOrders(2, /*with_predicate=*/false);
+    auto executor = build(*plan);
+    EXPECT_TRUE(collectAll(*executor).empty());
+}
+
+TEST_F(JoinTest, InitRewindsTheJoin) {
+    createUsersTable();
+    seedUsers(5);
+    createAndSeedOrders();
+
+    auto plan     = usersJoinOrders(2);
+    auto executor = build(*plan);
+    auto first    = collectAll(*executor);
+    auto second   = collectAll(*executor);
+
+    EXPECT_EQ(first.size(), 3u);
+    EXPECT_EQ(pairsOf(first), pairsOf(second));
+}
+
+TEST_F(JoinTest, NextBeforeInitFails) {
+    createUsersTable();
+    createAndSeedOrders();
+
+    auto  plan     = usersJoinOrders(2);
+    auto  executor = build(*plan);
+    Tuple tuple;
+    auto  result = executor->next(&tuple);
+
+    ASSERT_TRUE(result.isErr());
+    EXPECT_EQ(result.error().code, Error::Code::ExecutorNotInitialized);
+}
+
+TEST_F(JoinTest, ExhaustedJoinKeepsReturningFalse) {
+    createUsersTable();
+    seedUsers(2);
+    createAndSeedOrders();
+
+    auto plan     = usersJoinOrders(1);
+    auto executor = build(*plan);
+    collectAll(*executor);
+
+    Tuple tuple;
+    for (int i = 0; i < 3; ++i) {
+        auto result = executor->next(&tuple);
+        ASSERT_TRUE(result.isOk()) << result.error().message;
+        EXPECT_FALSE(result.value());
+    }
+}
+
+TEST_F(JoinTest, ClashingColumnNamesAreRejected) {
+    createUsersTable();
+    createTable("users_archive", "table_users_archive", usersSchema());
+
+    auto result = NestedLoopJoinPlanNode::create(scanOf("users"), scanOf("users_archive"),
+                                                 nullptr);
+    ASSERT_TRUE(result.isErr());
+    EXPECT_EQ(result.error().code, Error::Code::SchemaInvalid);
+}
+
+TEST_F(JoinTest, NullChildrenAreRejected) {
+    createUsersTable();
+
+    auto result = NestedLoopJoinPlanNode::create(scanOf("users"), nullptr, nullptr);
+    ASSERT_TRUE(result.isErr());
+    EXPECT_EQ(result.error().code, Error::Code::PlanInvalid);
+}
+
+TEST_F(JoinTest, AZeroBlockSizeIsRejected) {
+    createUsersTable();
+    createAndSeedOrders();
+
+    auto result = NestedLoopJoinPlanNode::create(scanOf("users"), scanOf("orders"), nullptr, 0);
+    ASSERT_TRUE(result.isErr());
+    EXPECT_EQ(result.error().code, Error::Code::PlanInvalid);
+}
+
+TEST_F(JoinTest, ANonBooleanPredicateIsRejected) {
+    createUsersTable();
+    createAndSeedOrders();
+
+    auto result = NestedLoopJoinPlanNode::create(scanOf("users"), scanOf("orders"),
+                                                 lit(Value{int32_t{1}}));
+    ASSERT_TRUE(result.isErr());
+    EXPECT_EQ(result.error().code, Error::Code::TypeMismatch);
+}
+
+TEST_F(JoinTest, AMistypedPredicateFailsAtRunTime) {
+    createUsersTable();
+    seedUsers(2);
+    createAndSeedOrders();
+
+    auto left   = scanOf("users");
+    auto right  = scanOf("orders");
+    auto joined = NestedLoopJoinPlanNode::joinSchema(left->outputSchema(), right->outputSchema());
+    ASSERT_TRUE(joined.isOk());
+    const Schema schema = joined.take();
+
+    // name (VARCHAR) = user_id (INT32) is only detectable per row.
+    auto plan = NestedLoopJoinPlanNode::create(
+        std::move(left), std::move(right),
+        cmp(ComparisonType::EQ, col(schema, "name"), col(schema, "user_id")));
+    ASSERT_TRUE(plan.isOk()) << plan.error().message;
+    auto executor = build(*plan.value());
+
+    EXPECT_EQ(drainUntilError(*executor).code, Error::Code::TypeMismatch);
+}
+
+TEST_F(JoinTest, DeleteAboveAJoinIsRejected) {
+    createUsersTable();
+    createAndSeedOrders();
+
+    auto result = DeletePlanNode::create(usersRef(), usersJoinOrders(2));
+    ASSERT_TRUE(result.isErr());
+}
+
+TEST_F(JoinTest, JoinFilterProjectComposes) {
+    // SELECT name, amount FROM users JOIN orders ON id = user_id WHERE amount > 5.0
+    createUsersTable();
+    seedUsers(5);
+    createAndSeedOrders();
+
+    auto join = usersJoinOrders(2);
+    const Schema schema = join->outputSchema();
+
+    auto filter = filterOf(std::move(join),
+                           cmp(ComparisonType::GT, col(schema, "amount"), lit(Value{5.0})));
+    auto plan = projectOf(std::move(filter),
+                          exprs(col(schema, "name"), col(schema, "amount")),
+                          {"name", "amount"});
+
+    ExecutionEngine engine(ctx_.get());
+    auto            result = engine.execute(plan.get());
+    ASSERT_TRUE(result.isOk()) << result.error().message;
+
+    auto rows = result.take();
+    ASSERT_EQ(rows.size(), 2u); // orders 11 (10.0) and 12 (15.0)
+    double total = 0;
+    for (const auto& row : rows) {
+        total += std::get<double>(row.get(1));
+    }
+    EXPECT_DOUBLE_EQ(total, 25.0);
+}
+
+TEST_F(JoinTest, SelfJoinWorksThroughAliasingProjections) {
+    // users a JOIN users b ON a.id = b.id, with b's columns renamed.
+    createUsersTable();
+    seedUsers(3);
+
+    const Schema schema = usersSchema();
+    auto         right  = projectOf(scanOf("users"),
+                                    exprs(col(schema, "id"), col(schema, "name")),
+                                    {"other_id", "other_name"});
+    auto         left   = projectOf(scanOf("users"),
+                                    exprs(col(schema, "id"), col(schema, "name")),
+                                    {"id", "name"});
+
+    auto joined = NestedLoopJoinPlanNode::joinSchema(left->outputSchema(), right->outputSchema());
+    ASSERT_TRUE(joined.isOk()) << joined.error().message;
+    const Schema joined_schema = joined.take();
+
+    auto plan = NestedLoopJoinPlanNode::create(
+        std::move(left), std::move(right),
+        cmp(ComparisonType::LT, col(joined_schema, "id"), col(joined_schema, "other_id")), 2);
+    ASSERT_TRUE(plan.isOk()) << plan.error().message;
+    auto executor = build(*plan.value());
+
+    EXPECT_EQ(collectAll(*executor).size(), 3u); // (0,1) (0,2) (1,2)
+}
+
+// ─── CreateTable ─────────────────────────────────────────────────────────────
+
+class CreateTableTest : public ExecutorTest {
+protected:
+    static std::vector<Column> codeColumns() {
+        return {Column{"id", ColumnType::INT32, 0}, Column{"code", ColumnType::CHAR, 8}};
+    }
+
+    storage::Result<std::vector<Row>> runCreate(const std::string& name) {
+        auto plan = CreateTablePlanNode::create(name, codeColumns());
+        EXPECT_TRUE(plan.isOk()) << plan.error().message;
+        ExecutionEngine engine(ctx_.get());
+        return engine.execute(plan.value().get());
+    }
+};
+
+TEST_F(CreateTableTest, CreatesAndRegistersTheTable) {
+    auto result = runCreate("codes");
+    ASSERT_TRUE(result.isOk()) << result.error().message;
+    ASSERT_EQ(result.value().size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(result.value()[0].get(0)), 0);
+
+    auto tables = catalog_->listTables();
+    ASSERT_TRUE(tables.isOk());
+    ASSERT_EQ(tables.value().size(), 1u);
+    EXPECT_EQ(tables.value()[0], "codes");
+
+    auto info = catalog_->getTableInfo("codes");
+    ASSERT_TRUE(info.isOk());
+    EXPECT_EQ(info.value().file_name, "table_codes");
+    EXPECT_EQ(info.value().columns.size(), 2u);
+}
+
+TEST_F(CreateTableTest, NewTableIsEmptyAndWritable) {
+    ASSERT_TRUE(runCreate("codes").isOk());
+    EXPECT_EQ(liveRowCount("codes"), 0u);
+
+    std::vector<Row> rows;
+    rows.emplace_back(std::vector<Value>{int32_t{1}, std::string("abc")});
+    rows.emplace_back(std::vector<Value>{int32_t{2}, std::string("def")});
+    auto insert = InsertPlanNode::create(tableRef("codes"), std::move(rows));
+    ASSERT_TRUE(insert.isOk()) << insert.error().message;
+    EXPECT_EQ(runDml(*insert.value()), 2);
+
+    EXPECT_EQ(liveRowCount("codes"), 2u);
+}
+
+TEST_F(CreateTableTest, DuplicateNameFailsAndLeavesTheCatalogAlone) {
+    ASSERT_TRUE(runCreate("codes").isOk());
+    auto again = runCreate("codes");
+    ASSERT_TRUE(again.isErr());
+    EXPECT_EQ(again.error().code, Error::Code::DuplicateTable);
+
+    auto tables = catalog_->listTables();
+    ASSERT_TRUE(tables.isOk());
+    EXPECT_EQ(tables.value().size(), 1u);
+}
+
+TEST_F(CreateTableTest, InvalidSchemaIsRejectedAtPlanTime) {
+    auto plan = CreateTablePlanNode::create(
+        "dup", {Column{"a", ColumnType::INT32, 0}, Column{"a", ColumnType::INT64, 0}});
+    ASSERT_TRUE(plan.isErr());
+    EXPECT_EQ(plan.error().code, Error::Code::SchemaInvalid);
+
+    auto empty = CreateTablePlanNode::create("none", {});
+    ASSERT_TRUE(empty.isErr());
+    EXPECT_EQ(empty.error().code, Error::Code::SchemaInvalid);
+}
+
+TEST_F(CreateTableTest, UnsafeTableNamesAreRejectedAtPlanTime) {
+    for (const char* bad : {"", "a b", "../x", "x/y", "naïve", "x.y"}) {
+        auto plan = CreateTablePlanNode::create(bad, codeColumns());
+        ASSERT_TRUE(plan.isErr()) << "'" << bad << "'";
+        EXPECT_EQ(plan.error().code, Error::Code::PlanInvalid);
+    }
+    auto too_long = CreateTablePlanNode::create(std::string(MAX_TABLE_NAME_LENGTH + 1, 'a'),
+                                                codeColumns());
+    ASSERT_TRUE(too_long.isErr());
+    EXPECT_EQ(too_long.error().code, Error::Code::PlanInvalid);
+
+    // The longest legal name must actually fit the page directory's file registry.
+    auto longest = runCreate(std::string(MAX_TABLE_NAME_LENGTH, 'a'));
+    EXPECT_TRUE(longest.isOk()) << longest.error().message;
+}
+
+TEST_F(CreateTableTest, TableSurvivesARestart) {
+    ASSERT_TRUE(runCreate("codes").isOk());
+    std::vector<Row> rows;
+    rows.emplace_back(std::vector<Value>{int32_t{7}, std::string("xyz")});
+    auto insert = InsertPlanNode::create(tableRef("codes"), std::move(rows));
+    ASSERT_TRUE(insert.isOk());
+    EXPECT_EQ(runDml(*insert.value()), 1);
+
+    recycleBufferPool();
+
+    EXPECT_EQ(liveRowCount("codes"), 1u);
+}
+
+TEST_F(CreateTableTest, NextBeforeInitFails) {
+    auto plan = CreateTablePlanNode::create("codes", codeColumns());
+    ASSERT_TRUE(plan.isOk());
+    auto executor = build(*plan.value());
+    Tuple tuple;
+    auto  result = executor->next(&tuple);
+    ASSERT_TRUE(result.isErr());
+    EXPECT_EQ(result.error().code, Error::Code::ExecutorNotInitialized);
 }

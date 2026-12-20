@@ -20,24 +20,24 @@ using storage::Result;
 
 namespace {
 
-// pg_tables and pg_columns are the first two tables ever created in a fresh
+// dabbadb_tables and dabbadb_columns are the first two tables ever created in a fresh
 // database (see bootstrap()), so their header pages land on these fixed
 // logical ids. This is the catalog's own bootstrap anchor, in lieu of a
 // catalog-of-catalogs.
-inline constexpr LogicalPageId PG_TABLES_HEADER_PAGE_ID  = 0;
-inline constexpr LogicalPageId PG_COLUMNS_HEADER_PAGE_ID = 2;
+inline constexpr LogicalPageId DABBADB_TABLES_HEADER_PAGE_ID  = 0;
+inline constexpr LogicalPageId DABBADB_COLUMNS_HEADER_PAGE_ID = 2;
 
 // Not tied to MAX_COLUMN_NAME_LENGTH (that limit is about fitting a column
 // name into a table header page's fixed-width slot); these are ordinary row
 // values with no such constraint, just a generous identifier cap.
 inline constexpr uint32_t CATALOG_NAME_MAX_LENGTH = 63;
 
-// ─── pg_tables: table_id | table_name | file_name ────────────────────────────
+// ─── dabbadb_tables: table_id | table_name | file_name ────────────────────────────
 inline constexpr std::size_t PGT_TABLE_ID   = 0;
 inline constexpr std::size_t PGT_TABLE_NAME = 1;
 inline constexpr std::size_t PGT_FILE_NAME  = 2;
 
-// ─── pg_columns: table_id | column_name | column_type | column_length | ordinal_position ──
+// ─── dabbadb_columns: table_id | column_name | column_type | column_length | ordinal_position ──
 inline constexpr std::size_t PGC_TABLE_ID         = 0;
 inline constexpr std::size_t PGC_COLUMN_NAME      = 1;
 inline constexpr std::size_t PGC_COLUMN_TYPE      = 2;
@@ -62,10 +62,35 @@ Result<Schema> pgColumnsSchema() {
     });
 }
 
+// A TableInfo for one of the catalog's own tables, from its Schema.
+TableInfo describeSystemTable(const char* name, LogicalPageId id, const Schema& schema) {
+    TableInfo info;
+    info.table_id   = id;
+    info.table_name = name;
+    info.file_name  = SYSTEM_CATALOG_FILE_NAME;
+    for (const Column& column : schema.columns()) {
+        info.columns.push_back(ColumnInfo{column.name, column.type, column.length});
+    }
+    return info;
+}
+
 } // namespace
 
-SystemCatalog::SystemCatalog(TableHeap pg_tables, TableHeap pg_columns)
-    : pg_tables_(std::move(pg_tables)), pg_columns_(std::move(pg_columns)) {}
+std::vector<TableInfo> SystemCatalog::systemTables() {
+    std::vector<TableInfo> tables;
+    // The schemas are compile-time constants that Schema::create accepts (bootstrap()
+    // depends on that), so a failure here is not a runtime condition.
+    if (auto schema = pgTablesSchema(); schema.isOk()) {
+        tables.push_back(describeSystemTable("dabbadb_tables", DABBADB_TABLES_HEADER_PAGE_ID, schema.value()));
+    }
+    if (auto schema = pgColumnsSchema(); schema.isOk()) {
+        tables.push_back(describeSystemTable("dabbadb_columns", DABBADB_COLUMNS_HEADER_PAGE_ID, schema.value()));
+    }
+    return tables;
+}
+
+SystemCatalog::SystemCatalog(TableHeap dabbadb_tables, TableHeap dabbadb_columns)
+    : dabbadb_tables_(std::move(dabbadb_tables)), dabbadb_columns_(std::move(dabbadb_columns)) {}
 
 Result<SystemCatalog> SystemCatalog::bootstrap(BufferPoolManager&    bpm,
                                                 const PageDirectory& page_directory) {
@@ -83,10 +108,10 @@ Result<SystemCatalog> SystemCatalog::bootstrap(BufferPoolManager&    bpm,
     if (tables_result.isErr()) {
         return Result<SystemCatalog>::err(tables_result.error());
     }
-    TableHeap pg_tables = tables_result.take();
-    if (pg_tables.tableId() != PG_TABLES_HEADER_PAGE_ID) {
+    TableHeap dabbadb_tables = tables_result.take();
+    if (dabbadb_tables.tableId() != DABBADB_TABLES_HEADER_PAGE_ID) {
         return Result<SystemCatalog>::err(
-            Error::catalogCorrupted("pg_tables did not land on its reserved header page id"));
+            Error::catalogCorrupted("dabbadb_tables did not land on its reserved header page id"));
     }
 
     auto columns_schema_result = pgColumnsSchema();
@@ -98,23 +123,23 @@ Result<SystemCatalog> SystemCatalog::bootstrap(BufferPoolManager&    bpm,
     if (columns_result.isErr()) {
         return Result<SystemCatalog>::err(columns_result.error());
     }
-    TableHeap pg_columns = columns_result.take();
-    if (pg_columns.tableId() != PG_COLUMNS_HEADER_PAGE_ID) {
+    TableHeap dabbadb_columns = columns_result.take();
+    if (dabbadb_columns.tableId() != DABBADB_COLUMNS_HEADER_PAGE_ID) {
         return Result<SystemCatalog>::err(
-            Error::catalogCorrupted("pg_columns did not land on its reserved header page id"));
+            Error::catalogCorrupted("dabbadb_columns did not land on its reserved header page id"));
     }
 
-    return Result<SystemCatalog>::ok(SystemCatalog(std::move(pg_tables), std::move(pg_columns)));
+    return Result<SystemCatalog>::ok(SystemCatalog(std::move(dabbadb_tables), std::move(dabbadb_columns)));
 }
 
 Result<SystemCatalog> SystemCatalog::open(BufferPoolManager& bpm) {
     auto tables_result =
-        TableHeap::open(bpm, PG_TABLES_HEADER_PAGE_ID, SYSTEM_CATALOG_FILE_NAME);
+        TableHeap::open(bpm, DABBADB_TABLES_HEADER_PAGE_ID, SYSTEM_CATALOG_FILE_NAME);
     if (tables_result.isErr()) {
         return Result<SystemCatalog>::err(tables_result.error());
     }
     auto columns_result =
-        TableHeap::open(bpm, PG_COLUMNS_HEADER_PAGE_ID, SYSTEM_CATALOG_FILE_NAME);
+        TableHeap::open(bpm, DABBADB_COLUMNS_HEADER_PAGE_ID, SYSTEM_CATALOG_FILE_NAME);
     if (columns_result.isErr()) {
         return Result<SystemCatalog>::err(columns_result.error());
     }
@@ -125,7 +150,7 @@ Result<void> SystemCatalog::registerTable(const std::string& table_name,
                                            const std::string& file_name,
                                            LogicalPageId       table_id,
                                            const Schema&        schema) {
-    for (auto it = pg_tables_.begin(); it.isValid(); it.next()) {
+    for (auto it = dabbadb_tables_.begin(); it.isValid(); it.next()) {
         auto row_result = it.row();
         if (row_result.isErr()) {
             return Result<void>::err(row_result.error());
@@ -137,7 +162,7 @@ Result<void> SystemCatalog::registerTable(const std::string& table_name,
     }
 
     Row table_row(std::vector<Value>{static_cast<int64_t>(table_id), table_name, file_name});
-    auto insert_table_result = pg_tables_.insertRow(table_row);
+    auto insert_table_result = dabbadb_tables_.insertRow(table_row);
     if (insert_table_result.isErr()) {
         return Result<void>::err(insert_table_result.error());
     }
@@ -152,7 +177,7 @@ Result<void> SystemCatalog::registerTable(const std::string& table_name,
             static_cast<int32_t>(column.length),
             static_cast<int32_t>(i),
         });
-        auto insert_column_result = pg_columns_.insertRow(column_row);
+        auto insert_column_result = dabbadb_columns_.insertRow(column_row);
         if (insert_column_result.isErr()) {
             return Result<void>::err(insert_column_result.error());
         }
@@ -163,7 +188,7 @@ Result<void> SystemCatalog::registerTable(const std::string& table_name,
 
 Result<std::vector<std::string>> SystemCatalog::listTables() {
     std::vector<std::string> names;
-    for (auto it = pg_tables_.begin(); it.isValid(); it.next()) {
+    for (auto it = dabbadb_tables_.begin(); it.isValid(); it.next()) {
         auto row_result = it.row();
         if (row_result.isErr()) {
             return Result<std::vector<std::string>>::err(row_result.error());
@@ -177,7 +202,7 @@ Result<TableInfo> SystemCatalog::getTableInfo(const std::string& table_name) {
     TableInfo info;
     bool      found = false;
 
-    for (auto it = pg_tables_.begin(); it.isValid(); it.next()) {
+    for (auto it = dabbadb_tables_.begin(); it.isValid(); it.next()) {
         auto row_result = it.row();
         if (row_result.isErr()) {
             return Result<TableInfo>::err(row_result.error());
@@ -199,7 +224,7 @@ Result<TableInfo> SystemCatalog::getTableInfo(const std::string& table_name) {
 
     // (ordinal_position, ColumnInfo) pairs, sorted below into declaration order.
     std::vector<std::pair<int32_t, ColumnInfo>> ordered_columns;
-    for (auto it = pg_columns_.begin(); it.isValid(); it.next()) {
+    for (auto it = dabbadb_columns_.begin(); it.isValid(); it.next()) {
         auto row_result = it.row();
         if (row_result.isErr()) {
             return Result<TableInfo>::err(row_result.error());

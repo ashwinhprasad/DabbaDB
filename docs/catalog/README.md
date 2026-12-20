@@ -8,7 +8,7 @@ header page — fine for tests, useless for a real client that wants to say
 ```
                       ┌──────────────────────────┐
                       │        catalog            │   SystemCatalog
-                      │  (name -> table lookup)   │   pg_tables, pg_columns
+                      │  (name -> table lookup)   │   dabbadb_tables, dabbadb_columns
                       └────────────┬─────────────┘
                                    │ TableHeap::create / open, insertRow, TableIterator
                                    ▼
@@ -22,7 +22,7 @@ header page — fine for tests, useless for a real client that wants to say
 
 `SystemCatalog` is not a new storage layer — it is an ordinary client of the
 heap access method, exactly like a future SQL executor would be. It stores its
-own metadata in two heap tables (`pg_tables`, `pg_columns`), the same way any
+own metadata in two heap tables (`dabbadb_tables`, `dabbadb_columns`), the same way any
 other table would be stored.
 
 ## Module layout
@@ -44,7 +44,7 @@ below).
 ## Detailed documentation
 
 See [system-catalog.md](system-catalog.md) for the on-disk schema of
-`pg_tables`/`pg_columns`, the bootstrap invariant, and the full API walkthrough.
+`dabbadb_tables`/`dabbadb_columns`, the bootstrap invariant, and the full API walkthrough.
 
 ## Scope and future work
 

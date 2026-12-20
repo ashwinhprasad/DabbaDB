@@ -33,6 +33,8 @@ public:
             new LogicExpression(type_, left_->clone(), right_ ? right_->clone() : nullptr));
     }
 
+    bool isTrivial() const override { return left_->isTrivial() && (!right_ || right_->isTrivial()); }
+
     access_method::ColumnType returnType() const override {
         return access_method::ColumnType::BOOLEAN;
     }

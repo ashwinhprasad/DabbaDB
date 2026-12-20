@@ -219,11 +219,31 @@ NodeResult disambiguate(AbstractPlanNode::Ref right, const std::vector<LogicalCo
                                               std::move(aliases));
 }
 
-NodeResult translateNode(const LogicalPlan& plan);
+// `scan_lock_mode` is the row lock a SeqScan reached through Filter/Scan takes on the rows it
+// returns: S for a read, X when an UPDATE or DELETE sits on top and will write them.
+NodeResult translateNode(const LogicalPlan& plan,
+                         transaction::LockMode scan_lock_mode = transaction::LockMode::S);
 
-NodeResult translateFilter(const LogicalPlan& plan) {
+// A filter directly over a table scan is pushed into the scan, which then evaluates it under
+// the page latch and locks only the rows that match (a predicate that is not cheap enough to
+// run under the latch is still pushed; the scan evaluates it off-latch, see
+// AbstractExpression::isTrivial). A filter over anything else (a join, a sort, a stacked
+// filter) stays a FilterPlanNode.
+NodeResult translateFilter(const LogicalPlan& plan, transaction::LockMode scan_lock_mode) {
     const auto& filter = static_cast<const LogicalFilter&>(plan);
-    auto        child  = translateNode(*plan.childAt(0));
+    if (plan.childAt(0)->kind == LogicalPlanKind::Scan) {
+        auto table = makeTableRef(static_cast<const LogicalScan&>(*plan.childAt(0)).table);
+        if (table.isErr()) {
+            return nodeError(table.error());
+        }
+        auto predicate = translate(*filter.predicate,
+                                   Scope{plan.childAt(0)->output(), table.value().schema});
+        if (predicate.isErr()) {
+            return nodeError(predicate.error());
+        }
+        return execution::SeqScanPlanNode::create(table.take(), predicate.take(), scan_lock_mode);
+    }
+    auto        child  = translateNode(*plan.childAt(0), scan_lock_mode);
     if (child.isErr()) {
         return child;
     }
@@ -382,7 +402,7 @@ NodeResult translateUpdate(const LogicalPlan& plan) {
     if (table.isErr()) {
         return nodeError(table.error());
     }
-    auto child = translateNode(*plan.childAt(0));
+    auto child = translateNode(*plan.childAt(0), transaction::LockMode::X);
     if (child.isErr()) {
         return child;
     }
@@ -407,23 +427,23 @@ NodeResult translateDelete(const LogicalPlan& plan) {
     if (table.isErr()) {
         return nodeError(table.error());
     }
-    auto child = translateNode(*plan.childAt(0));
+    auto child = translateNode(*plan.childAt(0), transaction::LockMode::X);
     if (child.isErr()) {
         return child;
     }
     return execution::DeletePlanNode::create(table.take(), child.take());
 }
 
-NodeResult translateNode(const LogicalPlan& plan) {
+NodeResult translateNode(const LogicalPlan& plan, transaction::LockMode scan_lock_mode) {
     switch (plan.kind) {
         case LogicalPlanKind::Scan: {
             auto table = makeTableRef(static_cast<const LogicalScan&>(plan).table);
             if (table.isErr()) {
                 return nodeError(table.error());
             }
-            return execution::SeqScanPlanNode::create(table.take());
+            return execution::SeqScanPlanNode::create(table.take(), nullptr, scan_lock_mode);
         }
-        case LogicalPlanKind::Filter:  return translateFilter(plan);
+        case LogicalPlanKind::Filter:  return translateFilter(plan, scan_lock_mode);
         case LogicalPlanKind::Project: return translateProject(plan);
         case LogicalPlanKind::Join:    return translateJoin(plan);
         case LogicalPlanKind::Sort:    return translateSort(plan);

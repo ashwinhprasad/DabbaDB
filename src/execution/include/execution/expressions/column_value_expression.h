@@ -31,6 +31,7 @@ public:
         return AbstractExpression::Ref(new ColumnValueExpression(column_index_, column_));
     }
 
+    bool isTrivial() const override { return true; }
     access_method::ColumnType returnType()   const override { return column_.type; }
     uint32_t                  returnLength() const override { return column_.length; }
 

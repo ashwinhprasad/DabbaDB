@@ -35,6 +35,8 @@ public:
             new ArithmeticExpression(type_, left_->clone(), right_->clone(), return_type_));
     }
 
+    bool isTrivial() const override { return left_->isTrivial() && right_->isTrivial(); }
+
     access_method::ColumnType returnType() const override { return return_type_; }
 
     ArithmeticType arithmeticType() const { return type_; }

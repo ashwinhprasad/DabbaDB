@@ -42,6 +42,13 @@ public:
     // Column::length's contract.
     virtual uint32_t returnLength() const { return 0; }
 
+    // True if evaluate() is cheap and pure: no IO, no allocation beyond the Value it returns,
+    // no subquery or user code, no way to block. Such an expression may run while a page
+    // latch is held, which is what lets SeqScan evaluate a pushed-down predicate in place
+    // (see TableHeap::scanPage). Defaults to false, so a future node type (subquery, UDF) is
+    // never pushed under a latch by accident; it must opt in.
+    virtual bool isTrivial() const { return false; }
+
     // A deep copy. A plan that needs the same expression in two nodes (GroupByPlanNode
     // sorts on the keys it then groups by) clones it rather than sharing ownership.
     virtual Ref clone() const = 0;

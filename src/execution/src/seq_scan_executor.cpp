@@ -1,6 +1,8 @@
 // src/execution/src/seq_scan_executor.cpp
 #include "execution/executors/seq_scan_executor.h"
 
+#include "execution/predicate.h"
+
 namespace execution {
 
 using storage::Error;
@@ -36,19 +38,28 @@ Result<bool> SeqScanExecutor::next(Tuple* out) {
         return Result<bool>::err(
             Error::executorNotInitialized("SeqScanExecutor::next() called before init()"));
     }
-    if (!iterator_.isValid()) {
-        return Result<bool>::ok(false);
-    }
+    while (iterator_.isValid()) {
+        auto row_result = iterator_.row();
+        if (row_result.isErr()) {
+            return Result<bool>::err(row_result.error());
+        }
 
-    auto row_result = iterator_.row();
-    if (row_result.isErr()) {
-        return Result<bool>::err(row_result.error());
-    }
+        out->rid = iterator_.rid();
+        out->row = row_result.take();
+        iterator_.next();
 
-    out->rid = iterator_.rid();
-    out->row = row_result.take();
-    iterator_.next();
-    return Result<bool>::ok(true);
+        if (const auto* predicate = plan_->predicate()) {
+            auto matched = evaluatePredicate(*predicate, out->row, plan_->outputSchema());
+            if (matched.isErr()) {
+                return Result<bool>::err(matched.error());
+            }
+            if (!matched.value()) {
+                continue;
+            }
+        }
+        return Result<bool>::ok(true);
+    }
+    return Result<bool>::ok(false);
 }
 
 } // namespace execution

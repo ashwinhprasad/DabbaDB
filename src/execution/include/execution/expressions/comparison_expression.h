@@ -30,6 +30,8 @@ public:
             new ComparisonExpression(type_, left_->clone(), right_->clone()));
     }
 
+    bool isTrivial() const override { return left_->isTrivial() && right_->isTrivial(); }
+
     access_method::ColumnType returnType() const override {
         return access_method::ColumnType::BOOLEAN;
     }

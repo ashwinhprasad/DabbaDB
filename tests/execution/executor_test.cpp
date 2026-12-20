@@ -638,6 +638,75 @@ TEST_F(ExecutorTest, SeqScanKeepsIteratingCorrectlyAcrossPagesAfterInitReturns) 
     EXPECT_EQ(seen, 200u);
 }
 
+// ─── SeqScan with a pushed-down predicate (no transaction) ──────────────────
+
+TEST_F(ExecutorTest, SeqScanPlanNodeCarriesItsPredicateAndLockMode) {
+    createUsersTable();
+    const Schema schema = usersSchema();
+
+    auto plain = SeqScanPlanNode::create(tableRef("users"));
+    ASSERT_TRUE(plain.isOk());
+    const auto* plain_scan = static_cast<const SeqScanPlanNode*>(plain.value().get());
+    EXPECT_EQ(plain_scan->predicate(), nullptr);
+    EXPECT_EQ(plain_scan->rowLockMode(), transaction::LockMode::S);
+
+    auto filtered = SeqScanPlanNode::create(
+        tableRef("users"), cmp(ComparisonType::GT, col(schema, "id"), lit(Value{int32_t{1}})),
+        transaction::LockMode::X);
+    ASSERT_TRUE(filtered.isOk());
+    const auto* scan = static_cast<const SeqScanPlanNode*>(filtered.value().get());
+    EXPECT_NE(scan->predicate(), nullptr);
+    EXPECT_EQ(scan->rowLockMode(), transaction::LockMode::X);
+    EXPECT_EQ(scan->outputSchema().columnCount(), 4u);
+}
+
+TEST_F(ExecutorTest, SeqScanPlanNodeRejectsABadPredicateOrLockMode) {
+    createUsersTable();
+    const Schema schema = usersSchema();
+
+    auto non_boolean = SeqScanPlanNode::create(tableRef("users"), col(schema, "id"));
+    ASSERT_TRUE(non_boolean.isErr());
+    EXPECT_EQ(non_boolean.error().code, Error::Code::TypeMismatch);
+
+    auto bad_mode = SeqScanPlanNode::create(tableRef("users"), nullptr, transaction::LockMode::IX);
+    ASSERT_TRUE(bad_mode.isErr());
+    EXPECT_EQ(bad_mode.error().code, Error::Code::PlanInvalid);
+}
+
+TEST_F(ExecutorTest, SeqScanWithAPredicateReturnsOnlyMatchingRowsWithTheirRids) {
+    createUsersTable();
+    auto rids = seedUsers(6); // balances 0, 100, ..., 500
+    const Schema schema = usersSchema();
+
+    auto plan = SeqScanPlanNode::create(
+        tableRef("users"), cmp(ComparisonType::GT, col(schema, "balance"), lit(Value{250.0})));
+    ASSERT_TRUE(plan.isOk());
+    auto executor = build(*plan.value());
+    auto tuples   = collectAll(*executor);
+
+    EXPECT_EQ(intsAt(tuples, 0), (std::vector<int32_t>{3, 4, 5}));
+    ASSERT_EQ(tuples.size(), 3u);
+    EXPECT_TRUE(tuples[0].rid == rids[3]);
+    EXPECT_TRUE(tuples[2].rid == rids[5]);
+}
+
+TEST_F(ExecutorTest, SeqScanPredicateErrorsPropagate) {
+    createUsersTable();
+    seedUsers(2);
+    const Schema schema = usersSchema();
+
+    // A string compared with a number only fails per row, at run time.
+    auto plan = SeqScanPlanNode::create(
+        tableRef("users"), cmp(ComparisonType::EQ, col(schema, "name"), lit(Value{int32_t{1}})));
+    ASSERT_TRUE(plan.isOk());
+    auto executor = build(*plan.value());
+    ASSERT_TRUE(executor->init().isOk());
+    Tuple tuple;
+    auto  next = executor->next(&tuple);
+    ASSERT_TRUE(next.isErr());
+    EXPECT_EQ(next.error().code, Error::Code::TypeMismatch);
+}
+
 // ─── FilterExecutor ──────────────────────────────────────────────────────────
 
 TEST_F(ExecutorTest, FilterPassesOnlyMatchingTuples) {

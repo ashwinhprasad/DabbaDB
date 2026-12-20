@@ -25,6 +25,7 @@ public:
         return AbstractExpression::Ref(new ConstantExpression(value_, type_, length_));
     }
 
+    bool isTrivial() const override { return true; }
     access_method::ColumnType returnType()   const override { return type_; }
     uint32_t                  returnLength() const override { return length_; }
 

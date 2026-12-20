@@ -81,7 +81,7 @@ std::string physical(const std::string& sql, bool optimize = true) {
 
 TEST(PhysicalPlannerTest, ScanFilterProject) {
     EXPECT_EQ(physical("SELECT name FROM users WHERE id > 1"),
-              "(project[name] (filter[id,name,balance,active] (scan[id,name,balance,active])))");
+              "(project[name] (scan[id,name,balance,active]))");
 }
 
 TEST(PhysicalPlannerTest, JoinIsANestedLoopOverTheNarrowedInputs) {
@@ -121,8 +121,7 @@ TEST(PhysicalPlannerTest, SelfJoinRenamesTheSecondCopy) {
 TEST(PhysicalPlannerTest, InsertUpdateDelete) {
     EXPECT_EQ(physical("INSERT INTO profiles VALUES (1, 'x')"), "(insert[affected_rows])");
     EXPECT_EQ(physical("UPDATE users SET balance = balance + 1 WHERE id = 1"),
-              "(update[affected_rows] (filter[id,name,balance,active] "
-              "(scan[id,name,balance,active])))");
+              "(update[affected_rows] (scan[id,name,balance,active]))");
     EXPECT_EQ(physical("DELETE FROM users"),
               "(delete[affected_rows] (scan[id,name,balance,active]))");
 }

@@ -15,6 +15,7 @@ add_library(execution STATIC
     src/logic_expression.cpp
     src/arithmetic_expression.cpp
     src/plan_common.cpp
+    src/predicate.cpp
     src/seq_scan_plan_node.cpp
     src/filter_plan_node.cpp
     src/project_plan_node.cpp

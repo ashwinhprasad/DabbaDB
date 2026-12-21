@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Server and client | DabbaDB docs</title>
+<meta name="description" content="The gRPC server, the SQL prompt and the web UI: how a statement gets from your keyboard to the database.">
+<link rel="icon" type="image/png" href="../assets/favicon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Caveat:wght@600;700&family=JetBrains+Mono:wght@400;600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body class="docs-page">
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap wide">
+    <a class="brand" href="../index.html"><img src="../assets/dabbadb_icon_logo.png" alt="" width="44" height="44">DabbaDB</a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="index.html" aria-current="page">Docs</a>
+      <a href="https://github.com/ashwinhprasad/DabbaDB">GitHub</a>
+    </nav>
+  </div>
+</header>
+<div class="wrap wide docs-layout">
+  <aside class="docs-side">
+    <details class="docs-menu" id="docs-menu" open>
+      <summary>Menu</summary>
+      <nav class="docs-nav" aria-label="Documentation">
+        <ul><li><a href="../index.html">Home</a></li></ul>
+        <h2>Getting started</h2>
+        <ul><li><a href="index.html">Overview</a></li><li><a href="quickstart.html">Quickstart</a></li></ul>
+        <h2>Frontend</h2>
+        <ul>
+          <li><a href="server-and-client.html" aria-current="page">Server and client</a></li>
+          <li><a href="parser.html">DabbaDB Parser</a></li>
+          <li><a href="binder.html">DabbaDB Binder</a></li>
+        </ul>
+        <h2>Planning</h2>
+        <ul>
+          <li><a href="logical-planner.html">Logical Planner</a></li>
+          <li><a href="logical-optimizer.html">Logical Optimiser</a></li>
+          <li><a href="physical-planner.html">Physical Planner</a></li>
+        </ul>
+        <h2>Query Execution</h2>
+        <ul>
+          <li><a href="execution-model.html">Execution Model</a></li>
+        </ul>
+        <h2>Storage</h2>
+        <ul>
+          <li><a href="access-methods.html">Access Methods</a></li>
+          <li><a href="buffer-pool-manager.html">Buffer Pool Manager</a></li>
+          <li><a href="disk-manager.html">Disk Manager</a></li>
+        </ul>
+        <h2>Project</h2>
+        <ul>
+          <li><a href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/running-tests.md">Running tests</a></li>
+          <li><a href="https://github.com/ashwinhprasad/DabbaDB">Source code</a></li>
+        </ul>
+      </nav>
+    </details>
+  </aside>
+  <main id="main" class="doc">
+    <h1>Server and client</h1>
+    <p class="lede">The front door of DabbaDB. One binary, <code>dabbadb</code>, either serves a database over gRPC or opens a SQL prompt on a running server. A third program, <code>dabbadb-web</code>, puts a web UI on the same server.</p>
+
+    <h2 id="overview">How the pieces fit</h2>
+    <p>Everything a user types travels the same road. The prompt and the web UI are both clients of the gRPC server, and neither shares a single type with the engine. The wire protocol is the only contract between them.</p>
+    <div class="code"><pre> dabbadb connect                                     dabbadb serve
+┌───────────────────────┐                       ┌─────────────────────────┐
+│ Repl     (src/client) │                       │ Service   (src/server)  │
+│  splitter, LineSource │    gRPC / protobuf    │  proto &lt;-&gt; db types     │
+│  render               │ ────────────────────► │                         │
+│ Client                │  proto/dabbadb.proto  │ Database (src/database) │
+└───────────────────────┘                       │  parse, bind, plan,     │
+                                                │  optimise, execute      │
+ dabbadb-web  ── HTTP/JSON ──► web::Api ──►     └─────────────────────────┘
+                              client::Client (same gRPC stub)</pre></div>
+    <dl class="layer-list">
+      <dt><code>proto/dabbadb.proto</code></dt><dd>The wire protocol: <code>Ping</code>, <code>Execute</code> and <code>ListTables</code>.</dd>
+      <dt><code>src/database</code></dt><dd><code>db::Database</code>: one open database and the whole SQL pipeline. No networking.</dd>
+      <dt><code>src/server</code></dt><dd><code>server::Server</code>: the gRPC service wrapped around a <code>Database</code>.</dd>
+      <dt><code>src/client</code></dt><dd><code>client::Client</code> (the gRPC stub), the statement splitter, line input, result rendering and the <code>Repl</code>.</dd>
+      <dt><code>src/web</code></dt><dd><code>dabbadb-web</code>: the JSON API, the HTTP routes and an embedded UI.</dd>
+    </dl>
+
+    <h2 id="commands">The two commands</h2>
+    <div class="code"><pre>dabbadb serve   [--host HOST] [--port PORT] [--data-dir DIR]
+dabbadb connect [--host HOST] [--port PORT] [-c SQL]</pre></div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Option</th><th>Default</th><th>Meaning</th></tr></thead>
+      <tbody>
+        <tr><td><code>--host</code></td><td><code>127.0.0.1</code></td><td>Address to listen on, or to connect to. <code>0.0.0.0</code> accepts other machines.</td></tr>
+        <tr><td><code>--port</code></td><td><code>7878</code></td><td>For <code>serve</code>, <code>0</code> picks a free port and prints it. <code>connect</code> needs a real port.</td></tr>
+        <tr><td><code>--data-dir</code></td><td><code>./dabbadb-data</code></td><td><code>serve</code> only. Created if missing, reopened if it already holds a database.</td></tr>
+        <tr><td><code>-c SQL</code></td><td></td><td><code>connect</code> only: run the statements and exit.</td></tr>
+      </tbody>
+    </table></div>
+    <p><code>serve</code> opens the database, starts the gRPC server and then waits. A dedicated thread owns the shutdown signals: on Ctrl-C or SIGTERM it stops the server, rolls back any open transactions, flushes the database and exits. A second <code>serve</code> on the same data directory is refused, because the directory is guarded by an exclusive <code>flock</code> on <code>dabbadb.lock</code>. A port that is already taken is refused too, since the server turns off gRPC's port sharing.</p>
+
+    <h2 id="prompt">The SQL prompt</h2>
+    <p><code>connect</code> runs a REPL. It reads lines, cuts them into statements, sends each one to the server and prints what comes back.</p>
+    <div class="code"><pre><span class="prompt">dabbadb&gt;</span> SELECT *
+     ...&gt;   FROM t;
+<span class="out"> id | name
+----+-------
+  1 | Alice
+(1 row) (0.41 ms)</span></pre></div>
+    <ul>
+      <li><strong>Statement splitting.</strong> A statement ends at <code>;</code> and may span lines. The splitter understands SQL's lexical layer only, so a <code>;</code> inside a string, a quoted identifier or a comment does not end a statement. Whether the statement is valid is the server's call.</li>
+      <li><strong>Several statements on one line</strong> run in order.</li>
+      <li><strong>Line input</strong> sits behind a <code>LineSource</code> interface. With a terminal and GNU readline you get editing and history in <code>~/.dabbadb_history</code>. Without them it falls back to plain lines. Ctrl-C abandons the statement being typed, and Ctrl-D leaves.</li>
+      <li><strong>Backslash commands</strong> are recognised where a statement would start: <code>\dt</code> lists tables, <code>\d TABLE</code> describes one, <code>\?</code> shows help and <code>\q</code> quits.</li>
+      <li><strong>Transactions.</strong> The REPL remembers the transaction id the server hands back after <code>BEGIN</code> and sends it with every later statement, until the transaction commits or rolls back. Leaving with a transaction open rolls it back.</li>
+    </ul>
+    <p>Errors point at the problem. The server reports a line and column, and the client draws the caret:</p>
+    <div class="code"><pre><span class="out">Error (parse): expected 'FROM' but found 'FORM'
+LINE 1: SELECT * FORM t;
+                 ^</span></pre></div>
+    <p>With <code>-c</code>, or with input piped in, there is no banner and no prompt. The exit status is <code>0</code> if every statement succeeded and <code>1</code> at the first that failed. Later statements are not run.</p>
+    <div class="code"><pre>./build/dabbadb connect -c "SELECT * FROM t"
+./build/dabbadb connect &lt; setup.sql</pre></div>
+
+    <h2 id="protocol">The wire protocol</h2>
+    <p>Three calls, defined in <code>proto/dabbadb.proto</code>.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>RPC</th><th>What it does</th></tr></thead>
+      <tbody>
+        <tr><td><code>Ping</code></td><td>A cheap liveness check. It returns the server version, which the prompt shows in its banner.</td></tr>
+        <tr><td><code>Execute</code></td><td>Runs exactly one SQL statement. The request carries the SQL and a <code>transaction_id</code> (<code>0</code> means autocommit, or start a new transaction with <code>BEGIN</code>).</td></tr>
+        <tr><td><code>ListTables</code></td><td>Every table with its columns, plus the catalog's own tables. This feeds <code>\dt</code>, <code>\d</code> and the web catalog page.</td></tr>
+      </tbody>
+    </table></div>
+    <p><strong>Statement errors are data.</strong> A statement that fails does not fail the RPC. <code>ExecuteResponse</code> holds either a <code>ResultSet</code> or an <code>Error</code>, so a gRPC error status always means a transport problem. An <code>Error</code> carries a stage, a stable code such as <code>TableNotFound</code>, a message and, when known, a 1-based line and column.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Stage</th><th>Meaning</th></tr></thead>
+      <tbody>
+        <tr><td><code>parse</code></td><td>The SQL is not valid syntax.</td></tr>
+        <tr><td><code>bind</code></td><td>Names or types do not check out against the catalog.</td></tr>
+        <tr><td><code>plan</code></td><td>Valid, but the engine cannot turn it into a physical plan.</td></tr>
+        <tr><td><code>execute</code></td><td>It failed while running, including lock timeouts and transaction errors.</td></tr>
+        <tr><td><code>internal</code></td><td>A bug: an exception escaped the engine.</td></tr>
+      </tbody>
+    </table></div>
+    <p>A <code>Value</code> carries exactly one of int32, int64, double, bool or string. There is no NULL in the engine. The client decodes every value to text before anyone prints it.</p>
+
+    <h2 id="server">What the server does with a statement</h2>
+    <p><code>server::Service</code> is thin. It converts between protobuf messages and the types of <code>db::Database</code> and calls straight in. The real work is in <code>Database::execute</code>:</p>
+    <ol>
+      <li>Parse the SQL. If it is <code>BEGIN</code>, <code>COMMIT</code> or <code>ROLLBACK</code>, the database handles it itself and the binder never sees it.</li>
+      <li>Find the transaction. A request with an id looks it up and fails with <code>InvalidTransaction</code> if it is unknown. A request without one starts a fresh transaction that commits when the statement finishes.</li>
+      <li>Take a lock on the catalog: shared for most statements, exclusive for <code>CREATE TABLE</code>.</li>
+      <li>Run the pipeline: <code>planStatement</code> (parse tree to a bound, logical plan, see the <a href="parser.html">parser</a>, <a href="binder.html">binder</a> and <a href="logical-planner.html">logical planner</a>), <code>optimizeLogical</code> (the <a href="logical-optimizer.html">optimiser</a>), <code>planPhysical</code> (the <a href="physical-planner.html">physical planner</a>), then the <a href="execution-model.html">execution engine</a>.</li>
+      <li>On success, flush the buffer pool if the transaction changed data, then commit and attach the transaction id and state to the reply. On failure, roll the transaction back and return the error.</li>
+    </ol>
+    <p>Statements of one transaction are serialised by a per-transaction lock. Different transactions run concurrently and are kept apart by the lock manager and the deadlock detector.</p>
+    <div class="aside"><p>A SELECT returns at most 5000 rows. The reply still reports the full count with <code>total_rows</code> and sets <code>truncated</code>, and the prompt says so. Results are not streamed.</p></div>
+
+    <h2 id="web">The web UI</h2>
+    <p><code>dabbadb-web</code> is a separate program for a server that is already running. It connects over gRPC like <code>connect</code> does and serves two pages over HTTP: a query page with one result tab per statement, and a catalog page showing tables, columns and the two system tables.</p>
+    <div class="code"><pre>./build/dabbadb serve --port 7878
+./build/dabbadb-web --server-port 7878     # then open http://127.0.0.1:8080</pre></div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Option</th><th>Default</th><th>Meaning</th></tr></thead>
+      <tbody>
+        <tr><td><code>--host</code> / <code>--port</code></td><td><code>127.0.0.1</code> / <code>8080</code></td><td>Where the web UI listens.</td></tr>
+        <tr><td><code>--server-host</code> / <code>--server-port</code></td><td><code>127.0.0.1</code> / <code>7878</code></td><td>Where <code>dabbadb serve</code> is.</td></tr>
+      </tbody>
+    </table></div>
+    <p>It refuses to start if it cannot reach the server. Once running it survives a server restart: the page shows a "not reachable" banner while the server is down and recovers by itself. The page talks to a small JSON API, which a script can use too. Cell values are always strings, so a <code>BIGINT</code> is never rounded by JSON.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Endpoint</th><th>Answers</th></tr></thead>
+      <tbody>
+        <tr><td><code>GET /api/health</code></td><td>Whether the server is reachable, its address and version. Always 200.</td></tr>
+        <tr><td><code>POST /api/execute</code></td><td>Runs the statements in <code>sql</code> in order and stops at the first error, returning one outcome per statement. A failing statement is still a 200. A malformed request is 400, and an unreachable server is 502. An optional <code>transaction_id</code> (a decimal string) continues a transaction.</td></tr>
+        <tr><td><code>GET /api/catalog</code></td><td>The registered tables and the system tables, with columns.</td></tr>
+      </tbody>
+    </table></div>
+    <p>The UI itself (plain HTML, CSS and JavaScript, no build step) is compiled into the binary, so <code>dabbadb-web</code> is a single file.</p>
+
+    <h2 id="limits">Limits</h2>
+    <ul>
+      <li>There is no authentication and no encryption. Keep <code>--host</code> on <code>127.0.0.1</code> unless you trust the network. Anyone who reaches the server or the web UI can run any SQL.</li>
+      <li>Results are capped at 5000 rows and are sent in one message.</li>
+      <li>The server needs gRPC and protobuf. Build with <code>-DDABBADB_BUILD_SERVER=OFF</code> to get the engine without them, in which case <code>dabbadb</code> is only a stub.</li>
+    </ul>
+
+  </main>
+  <aside class="docs-toc" aria-label="In this page">
+    <p class="toc-title">In this page</p>
+    <ul><li><a href="#overview">How the pieces fit</a></li><li><a href="#commands">The two commands</a></li><li><a href="#prompt">The SQL prompt</a></li><li><a href="#protocol">The wire protocol</a></li><li><a href="#server">What the server does with a statement</a></li><li><a href="#web">The web UI</a></li><li><a href="#limits">Limits</a></li></ul>
+  </aside>
+</div>
+<footer class="site-footer">
+  <div class="wrap wide"><p>DabbaDB is a learning project and is not production-ready.</p></div>
+</footer>
+<script src="../assets/site.js"></script>
+</body>
+</html>

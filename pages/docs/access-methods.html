@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Access Methods | DabbaDB docs</title>
+<meta name="description" content="How DabbaDB stores tables: the heap access method, slotted pages, variable-length records and how rows are traversed.">
+<link rel="icon" type="image/png" href="../assets/favicon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Caveat:wght@600;700&family=JetBrains+Mono:wght@400;600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body class="docs-page">
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap wide">
+    <a class="brand" href="../index.html"><img src="../assets/dabbadb_icon_logo.png" alt="" width="44" height="44">DabbaDB</a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="index.html" aria-current="page">Docs</a>
+      <a href="https://github.com/ashwinhprasad/DabbaDB">GitHub</a>
+    </nav>
+  </div>
+</header>
+<div class="wrap wide docs-layout">
+  <aside class="docs-side">
+    <details class="docs-menu" id="docs-menu" open>
+      <summary>Menu</summary>
+      <nav class="docs-nav" aria-label="Documentation">
+        <ul><li><a href="../index.html">Home</a></li></ul>
+        <h2>Getting started</h2>
+        <ul><li><a href="index.html">Overview</a></li><li><a href="quickstart.html">Quickstart</a></li></ul>
+        <h2>Frontend</h2>
+        <ul>
+          <li><a href="server-and-client.html">Server and client</a></li>
+          <li><a href="parser.html">DabbaDB Parser</a></li>
+          <li><a href="binder.html">DabbaDB Binder</a></li>
+        </ul>
+        <h2>Planning</h2>
+        <ul>
+          <li><a href="logical-planner.html">Logical Planner</a></li>
+          <li><a href="logical-optimizer.html">Logical Optimiser</a></li>
+          <li><a href="physical-planner.html">Physical Planner</a></li>
+        </ul>
+        <h2>Query Execution</h2>
+        <ul>
+          <li><a href="execution-model.html">Execution Model</a></li>
+        </ul>
+        <h2>Storage</h2>
+        <ul>
+          <li><a href="access-methods.html" aria-current="page">Access Methods</a></li>
+          <li><a href="buffer-pool-manager.html">Buffer Pool Manager</a></li>
+          <li><a href="disk-manager.html">Disk Manager</a></li>
+        </ul>
+        <h2>Project</h2>
+        <ul>
+          <li><a href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/running-tests.md">Running tests</a></li>
+          <li><a href="https://github.com/ashwinhprasad/DabbaDB">Source code</a></li>
+        </ul>
+      </nav>
+    </details>
+  </aside>
+  <main id="main" class="doc">
+    <h1>Access Methods</h1>
+    <p class="lede">An access method is the part of the database that knows how a table is stored. It takes rows in, hands rows back, and tells everything above it where each row lives. DabbaDB has one: the <strong>heap</strong>, which keeps rows in no particular order in a chain of pages.</p>
+
+    <h2 id="where">Where it sits</h2>
+    <div class="exec-stack">
+      <div class="exec-layer"><strong>Executors</strong><span>Ask for tuples: <a href="execution-model.html#seq-scan">the sequential scan</a>, inserts, updates and deletes.</span></div>
+      <div class="exec-layer hot"><strong>Access method</strong><span><code>TableHeap</code>: rows, pages, slots and RIDs. This page.</span></div>
+      <div class="exec-layer"><strong>Buffer pool</strong><span>Keeps pages in memory and hands them out as guarded references. <a href="buffer-pool-manager.html">Buffer Pool Manager</a>.</span></div>
+      <div class="exec-layer"><strong>Page directory and disk manager</strong><span>Turn a page id into bytes in a file. <a href="disk-manager.html">Disk Manager</a>.</span></div>
+    </div>
+    <p>The access method never touches a file. It asks the buffer pool for a page by its logical id, edits the bytes in that page, and lets the guard go. Everything on this page is therefore about <em>how bytes are arranged inside 4096-byte pages</em>.</p>
+    <div class="aside"><p>Only the heap access method exists today. Index access methods are not supported yet, so every lookup is a scan of the table or a read by <code>RID</code>. They are planned, and they will sit next to the heap in this layer.</p></div>
+
+    <h2 id="schema">Schemas, values and rows</h2>
+    <p>A <code>Schema</code> is the list of a table's columns, in order, with a type for each. It is validated when it is created: at least one column, unique names of at most 31 characters, a nonzero length on <code>CHAR</code> and <code>VARCHAR</code> and a zero length on everything else. A row in memory is a <code>Row</code>: one <code>Value</code> per column, where a value is an <code>int32</code>, <code>int64</code>, <code>double</code>, <code>bool</code> or <code>string</code>. There is no NULL, so a row always has a value for every column.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Type</th><th>Bytes on the page</th></tr></thead>
+      <tbody>
+        <tr><td><code>INT32</code></td><td>4</td></tr>
+        <tr><td><code>INT64</code>, <code>DOUBLE</code></td><td>8</td></tr>
+        <tr><td><code>BOOLEAN</code></td><td>1</td></tr>
+        <tr><td><code>CHAR(n)</code></td><td><code>n</code>, always. A shorter value is padded with zero bytes.</td></tr>
+        <tr><td><code>VARCHAR(n)</code></td><td>2 + the length of the value. A <code>u16</code> length comes first, then the characters. At most <code>n + 2</code>.</td></tr>
+      </tbody>
+    </table></div>
+    <p>Storing a row is just writing its columns one after another in schema order. There is no row header, no alignment padding and no null bitmap. Reading it back walks the same columns, and a <code>VARCHAR</code>'s length prefix says how far to advance. That is why a row's size depends on its data, and why the schema only knows the <em>largest</em> a row can be: <code>rowSize()</code> is the sum of the maximum widths.</p>
+    <figure class="stepper-figure">
+    <script type="application/json" class="stepper-data">{"kind": "scene", "w": 640, "h": 330, "label": "How the same row is stored with VARCHAR and with CHAR", "items": [{"id": "at", "type": "text", "x": 20, "y": 24, "text": "(1, 'alice', 100.0) with VARCHAR(20)", "size": 19}, {"id": "a0", "type": "box", "x": 20, "y": 32, "w": 56, "h": 44, "k": "id", "d": ["4 B"], "g": "a", "kf": 15}, {"id": "a1", "type": "box", "x": 76, "y": 32, "w": 28, "h": 44, "k": "len", "d": ["= 5"], "g": "b", "kf": 15}, {"id": "a2", "type": "box", "x": 104, "y": 32, "w": 70, "h": 44, "k": "alice", "d": ["5 B"], "g": "d", "kf": 15}, {"id": "a3", "type": "box", "x": 174, "y": 32, "w": 112, "h": 44, "k": "balance", "d": ["8 B"], "g": "a", "kf": 15}, {"id": "an", "type": "text", "x": 296, "y": 60, "text": "19 bytes", "size": 19, "color": "stamp"}, {"id": "bt", "type": "text", "x": 20, "y": 100, "text": "(2, 'bob', 250.0) with VARCHAR(20)", "size": 19}, {"id": "b0", "type": "box", "x": 20, "y": 108, "w": 56, "h": 44, "k": "id", "d": ["4 B"], "g": "a", "kf": 15}, {"id": "b1", "type": "box", "x": 76, "y": 108, "w": 28, "h": 44, "k": "len", "d": ["= 3"], "g": "b", "kf": 15}, {"id": "b2", "type": "box", "x": 104, "y": 108, "w": 42, "h": 44, "k": "bob", "d": ["3 B"], "g": "d", "kf": 15}, {"id": "b3", "type": "box", "x": 146, "y": 108, "w": 112, "h": 44, "k": "balance", "d": ["8 B"], "g": "a", "kf": 15}, {"id": "bn", "type": "text", "x": 268, "y": 136, "text": "17 bytes", "size": 19, "color": "stamp"}, {"id": "ct", "type": "text", "x": 20, "y": 176, "text": "(1, 'alice', 100.0) with CHAR(20)", "size": 19}, {"id": "c0", "type": "box", "x": 20, "y": 184, "w": 56, "h": 44, "k": "id", "d": ["4 B"], "g": "a", "kf": 15}, {"id": "c1", "type": "box", "x": 76, "y": 184, "w": 70, "h": 44, "k": "alice", "d": ["5 B"], "g": "d", "kf": 15}, {"id": "c2", "type": "box", "x": 146, "y": 184, "w": 210, "h": 44, "k": "zero padding", "d": ["15 B"], "g": "x", "kf": 15}, {"id": "c3", "type": "box", "x": 356, "y": 184, "w": 112, "h": 44, "k": "balance", "d": ["8 B"], "g": "a", "kf": 15}, {"id": "cn", "type": "text", "x": 478, "y": 212, "text": "32 bytes, always", "size": 19, "color": "stamp"}, {"id": "mt", "type": "text", "x": 20, "y": 252, "text": "the most a VARCHAR(20) row can take: rowSize() = 4 + (2 + 20) + 8", "size": 19}, {"id": "mx", "type": "box", "x": 20, "y": 260, "w": 476, "h": 40, "k": "34 bytes (upper bound, never stored as such)", "g": "none", "dash": true, "kf": 16}], "static": true}</script>
+    <div class="stepper-stage" role="img" aria-label="How the same row is stored with VARCHAR and with CHAR"></div>
+    <figcaption><span class="tree-legend b"></span>length prefix: a <code>u16</code> before every <code>VARCHAR</code> value. <span class="tree-legend d"></span>the characters, only as many as the value has. <span class="tree-legend x"></span>padding, only in a <code>CHAR</code>. Columns sit back to back in schema order, with no row header, no alignment padding and no null bitmap.</figcaption>
+    </figure>
+    <p>A value longer than its column allows is rejected with <code>RecordTooLarge</code> instead of being cut. A table whose largest possible row, plus the 8-byte page header and one 4-byte slot, would not fit in a page cannot be created.</p>
+
+    <h2 id="table">The structure of a table</h2>
+    <p>A table is stored in <em>one file</em>, named <code>table_&lt;name&gt;.dbb</code> (the two catalog tables share <code>system.dbb</code>). The file holds two kinds of page:</p>
+    <ul>
+      <li>One <strong>header page</strong>, which describes the table.</li>
+      <li>A chain of <strong>data pages</strong>, which hold the rows. Each data page names the next one, so they form a singly linked list.</li>
+    </ul>
+    <figure class="stepper-figure">
+    <script type="application/json" class="stepper-data">{"kind": "scene", "w": 780, "h": 410, "label": "A table: one header page and a chain of data pages", "items": [{"id": "file", "type": "text", "x": 20, "y": 26, "text": "table_users.dbb  (one file per table)", "size": 20}, {"id": "hdr", "type": "box", "x": 20, "y": 44, "w": 270, "h": 232, "k": "Header page", "d": ["magic       0xDABBADB00A55E11A", "version     1", "record_size 34  (max row)", "column_count 3", "first_page_id -> P1", "last_page_id  -> P3", "page_count   3", "columns: id INT32,", "         name VARCHAR(20),", "         balance DOUBLE"], "g": "a", "kf": 20, "left": true}, {"id": "pgP1", "type": "box", "x": 320, "y": 44, "w": 130, "h": 150, "k": "Data page P1", "d": ["next: P2", "slots: 4"], "g": "none", "kf": 17}, {"id": "pgP2", "type": "box", "x": 480, "y": 44, "w": 130, "h": 150, "k": "Data page P2", "d": ["next: P3", "slots: 3"], "g": "none", "kf": 17}, {"id": "pgP3", "type": "box", "x": 640, "y": 44, "w": 130, "h": 150, "k": "Data page P3", "d": ["next: none", "slots: 2"], "g": "none", "kf": 17}, {"id": "slot", "type": "box", "x": 490, "y": 134, "w": 110, "h": 28, "k": "slot 1", "g": "d", "kf": 15}, {"id": "a1", "type": "arrow", "x1": 290, "y1": 100, "x2": 320, "y2": 100, "label": "first", "lx": 305, "ly": 88}, {"id": "a2", "type": "arrow", "x1": 450, "y1": 100, "x2": 480, "y2": 100}, {"id": "a3", "type": "arrow", "x1": 610, "y1": 100, "x2": 640, "y2": 100}, {"id": "last", "type": "arrow", "x1": 190, "y1": 276, "x2": 700, "y2": 196, "dash": true, "label": "last_page_id", "lx": 420, "ly": 280}, {"id": "rid", "type": "arrow", "x1": 545, "y1": 312, "x2": 545, "y2": 166, "color": "stamp"}, {"id": "ridt", "type": "text", "x": 545, "y": 340, "text": "RID { page_id = P2, slot_num = 1 }", "size": 21, "anchor": "middle", "color": "stamp"}, {"id": "ridn", "type": "text", "x": 545, "y": 366, "text": "a row address: which page, which slot", "size": 17, "anchor": "middle"}], "static": true}</script>
+    <div class="stepper-stage" role="img" aria-label="A table: one header page and a chain of data pages"></div>
+    <figcaption><span class="tree-legend a"></span>the header page is the table's identity: its page id is what the catalog stores as <code>table_id</code>. The data pages form a singly linked list through <code>next_page_id</code>. The header remembers the first page (where scans start) and the last (where inserts go).</figcaption>
+    </figure>
+    <p>The header page is the table's identity. The id of that page is what the catalog stores as a table's <code>table_id</code>, and it is all <code>TableHeap::open</code> needs to bring a table back after a restart. Its layout:</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Offset</th><th>Field</th><th>Meaning</th></tr></thead>
+      <tbody>
+        <tr><td>0</td><td><code>magic</code> (u64)</td><td><code>0xDABBADB00A55E11A</code>. Checked on open; a mismatch is <code>TableCorrupted</code>.</td></tr>
+        <tr><td>8</td><td><code>version</code> (u32)</td><td>Currently 1.</td></tr>
+        <tr><td>12</td><td><code>record_size</code> (u32)</td><td>The schema's maximum row size. Also cross-checked on open.</td></tr>
+        <tr><td>16</td><td><code>column_count</code> (u16)</td><td>How many column entries follow.</td></tr>
+        <tr><td>20</td><td><code>first_page_id</code> (u32)</td><td>Where every scan starts.</td></tr>
+        <tr><td>24</td><td><code>last_page_id</code> (u32)</td><td>Where every insert goes.</td></tr>
+        <tr><td>28</td><td><code>page_count</code> (u32)</td><td>Number of data pages.</td></tr>
+        <tr><td>32</td><td>column entries</td><td>40 bytes each: a 32-byte zero-padded name, the type (u8) and the length (u32). The rest of the page can hold 101 of them, which is the most columns a table can have.</td></tr>
+      </tbody>
+    </table></div>
+    <p>Page ids in the picture, and in the RID below, are <em>logical</em> ids that are unique across the whole database. Which file and which position a logical page lives at is the page directory's business, covered on the <a href="disk-manager.html#directory">disk manager page</a>.</p>
+    <h3>RIDs</h3>
+    <p>A row is addressed by its <strong>RID</strong>, a pair <code>{page_id, slot_num}</code>: which data page it is on and which slot of that page holds it. The slot, not the byte position, is the address, so where a record sits inside its page is free to change without its RID changing. RIDs are what travel alongside a row through the executors, so that an <code>UPDATE</code> or <code>DELETE</code> can find the row again.</p>
+
+    <h2 id="page">The structure of a page</h2>
+    <p>Every data page is a <strong>slotted page</strong>. A slotted page has to store records of different sizes, so it separates <em>finding</em> a record from <em>holding</em> it. A small directory of slots grows from the front of the page, the records grow from the back, and the free space is whatever is left in the middle.</p>
+    <figure class="stepper-figure">
+    <script type="application/json" class="stepper-data">{"kind": "scene", "w": 780, "h": 560, "label": "The layout of one slotted heap page", "items": [{"id": "tl", "type": "text", "x": 90, "y": 22, "text": "one 4096-byte page (not to scale)", "size": 19}, {"id": "h", "type": "box", "x": 90, "y": 32, "w": 300, "h": 82, "k": "Page header  (8 bytes)", "d": ["next_page_id      = P2", "slot_count        = 3", "free_space_offset = 4041"], "g": "a", "kf": 18}, {"id": "s0", "type": "box", "x": 90, "y": 128, "w": 300, "h": 28, "d": ["slot 0:  offset 4077  length 19"], "g": "b"}, {"id": "s1", "type": "box", "x": 90, "y": 160, "w": 300, "h": 28, "d": ["slot 1:  offset 4060  length 17"], "g": "b"}, {"id": "s2", "type": "box", "x": 90, "y": 192, "w": 300, "h": 28, "d": ["slot 2:  offset 4041  length 19"], "g": "b"}, {"id": "sd", "type": "text", "x": 240.0, "y": 236, "text": "slot directory grows down  (4 bytes per slot)", "size": 17, "anchor": "middle"}, {"id": "fr", "type": "box", "x": 90, "y": 248, "w": 300, "h": 80, "k": "free space", "d": ["4041 - 20 = 4021 bytes"], "g": "none", "kf": 19, "dash": true}, {"id": "r2", "type": "box", "x": 90, "y": 344, "w": 300, "h": 34, "d": ["record of slot 2:  carol  (19 B)"], "g": "d"}, {"id": "r1", "type": "box", "x": 90, "y": 380, "w": 300, "h": 34, "d": ["record of slot 1:  bob  (17 B)"], "g": "d"}, {"id": "r0", "type": "box", "x": 90, "y": 416, "w": 300, "h": 34, "d": ["record of slot 0:  alice  (19 B)"], "g": "d"}, {"id": "rd", "type": "text", "x": 240.0, "y": 470, "text": "records grow up from the end of the page", "size": 17, "anchor": "middle"}, {"id": "o0", "type": "text", "x": 82, "y": 44, "text": "0", "size": 16, "anchor": "end", "mono": true}, {"id": "o8", "type": "text", "x": 82, "y": 140, "text": "8", "size": 16, "anchor": "end", "mono": true}, {"id": "o20", "type": "text", "x": 82, "y": 232, "text": "20", "size": 16, "anchor": "end", "mono": true}, {"id": "o4041", "type": "text", "x": 82, "y": 356, "text": "4041", "size": 16, "anchor": "end", "mono": true}, {"id": "o4060", "type": "text", "x": 82, "y": 392, "text": "4060", "size": 16, "anchor": "end", "mono": true}, {"id": "o4077", "type": "text", "x": 82, "y": 428, "text": "4077", "size": 16, "anchor": "end", "mono": true}, {"id": "o4096", "type": "text", "x": 82, "y": 462, "text": "4096", "size": 16, "anchor": "end", "mono": true}, {"id": "p0a", "type": "arrow", "x1": 390, "y1": 142, "x2": 420, "y2": 142, "nohead": true, "color": "stamp"}, {"id": "p0b", "type": "arrow", "x1": 420, "y1": 142, "x2": 420, "y2": 433, "nohead": true, "color": "stamp"}, {"id": "p0c", "type": "arrow", "x1": 420, "y1": 433, "x2": 390, "y2": 433, "color": "stamp"}, {"id": "p1a", "type": "arrow", "x1": 390, "y1": 174, "x2": 440, "y2": 174, "nohead": true, "color": "stamp"}, {"id": "p1b", "type": "arrow", "x1": 440, "y1": 174, "x2": 440, "y2": 397, "nohead": true, "color": "stamp"}, {"id": "p1c", "type": "arrow", "x1": 440, "y1": 397, "x2": 390, "y2": 397, "color": "stamp"}, {"id": "p2a", "type": "arrow", "x1": 390, "y1": 206, "x2": 460, "y2": 206, "nohead": true, "color": "stamp"}, {"id": "p2b", "type": "arrow", "x1": 460, "y1": 206, "x2": 460, "y2": 361, "nohead": true, "color": "stamp"}, {"id": "p2c", "type": "arrow", "x1": 460, "y1": 361, "x2": 390, "y2": 361, "color": "stamp"}, {"id": "n1", "type": "text", "x": 490, "y": 150, "text": "a slot is 4 bytes:", "size": 19}, {"id": "n2", "type": "text", "x": 490, "y": 174, "text": "offset (u16) | length (u16)", "size": 18, "mono": true}, {"id": "n3", "type": "text", "x": 490, "y": 204, "text": "bit 15 of length = tombstone", "size": 19}, {"id": "n4", "type": "text", "x": 490, "y": 240, "text": "the red lines are the offsets", "size": 18, "color": "stamp"}, {"id": "n5", "type": "text", "x": 490, "y": 262, "text": "stored in each slot", "size": 18, "color": "stamp"}, {"id": "n6", "type": "text", "x": 490, "y": 420, "text": "a record is just the serialized row:", "size": 18}, {"id": "n7", "type": "text", "x": 490, "y": 442, "text": "its length tells where it ends", "size": 18}], "static": true}</script>
+    <div class="stepper-stage" role="img" aria-label="The layout of one slotted heap page"></div>
+    <figcaption><span class="tree-legend a"></span>fixed 8-byte header. <span class="tree-legend b"></span>slot directory: one entry per record, growing forward. <span class="tree-legend d"></span>record data, growing backward from the end. The two grow toward each other and the gap between them is the free space. A row is found through its slot rather than by byte position, which is why an RID stays valid wherever the record sits in the page.</figcaption>
+    </figure>
+    <p>The 8-byte header has three fields:</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Field</th><th>Size</th><th>Meaning</th></tr></thead>
+      <tbody>
+        <tr><td><code>next_page_id</code></td><td>u32</td><td>The next page of the table, or the invalid-page sentinel on the last page.</td></tr>
+        <tr><td><code>slot_count</code></td><td>u16</td><td>How many slots exist, live and dead.</td></tr>
+        <tr><td><code>free_space_offset</code></td><td>u16</td><td>Where the record area starts. It begins at 4096 and only ever moves down.</td></tr>
+      </tbody>
+    </table></div>
+    <p>Each 4-byte slot holds the record's <code>offset</code> in the page and its <code>length</code>. The top bit of the length is the <strong>tombstone</strong> flag, which marks a deleted record and leaves the other 15 bits intact. Free space is the gap between the end of the slot directory (<code>8 + 4 * slot_count</code>) and <code>free_space_offset</code>. A new record needs its bytes <em>plus</em> 4 for a slot, which is how <code>insertRecord</code> decides whether it fits.</p>
+
+    <h2 id="varlen">Variable-length records</h2>
+    <p>With <code>VARCHAR</code> columns, no two rows need be the same size. The page copes with that in two ways. The slot stores the record's <em>actual</em> length, so each record occupies exactly the bytes it needs. And the slot directory, not the position, is how a record is found, so deleting or replacing one never shifts another.</p>
+    <p>The figure below plays one page through four inserts and a delete. Pay attention to how a freed slot is reused:</p>
+    <figure class="stepper-figure">
+    <script type="application/json" class="stepper-data">{"kind": "scene", "w": 780, "h": 470, "label": "Inserting, deleting and reusing space in a slotted page", "items": [{"id": "h", "type": "box", "x": 20, "y": 12, "w": 400, "h": 66, "k": "Page header", "d": ["slot_count = 0", "free_space_offset = 4096"], "g": "a", "kf": 18}, {"id": "s0", "type": "box", "x": 20, "y": 88, "w": 400, "h": 28, "d": [""], "g": "b", "hide": true}, {"id": "s1", "type": "box", "x": 20, "y": 120, "w": 400, "h": 28, "d": [""], "g": "b", "hide": true}, {"id": "s2", "type": "box", "x": 20, "y": 152, "w": 400, "h": 28, "d": [""], "g": "b", "hide": true}, {"id": "s3", "type": "box", "x": 20, "y": 184, "w": 400, "h": 28, "d": [""], "g": "b", "hide": true}, {"id": "fr", "type": "box", "x": 20, "y": 222, "w": 400, "h": 52, "k": "free space", "d": ["4096 - 8 = 4088 bytes"], "g": "none", "kf": 18, "dash": true}, {"id": "r0", "type": "box", "x": 20, "y": 402, "w": 400, "h": 34, "d": [""], "g": "d", "hide": true}, {"id": "r1", "type": "box", "x": 20, "y": 364, "w": 400, "h": 34, "d": [""], "g": "d", "hide": true}, {"id": "r2", "type": "box", "x": 20, "y": 326, "w": 400, "h": 34, "d": [""], "g": "d", "hide": true}, {"id": "r3", "type": "box", "x": 20, "y": 288, "w": 400, "h": 34, "d": [""], "g": "d", "hide": true}, {"id": "note", "type": "text", "x": 450, "y": 60, "text": "", "size": 19, "color": "stamp"}], "steps": [{"set": {"h": {"d": ["slot_count = 0", "free_space_offset = 4096"]}, "fr": {"d": ["4096 - 8 = 4088 bytes"]}, "note": {"text": ""}}, "out": []}, {"set": {"s0": {"hide": false, "g": "b", "d": ["slot 0:  offset 4077  length 19"]}, "r0": {"hide": false, "g": "d", "d": ["alice  (19 B)"]}, "h": {"d": ["slot_count = 1", "free_space_offset = 4077"]}, "fr": {"d": ["4077 - 12 = 4065 bytes"]}, "note": {"text": "slot + record: 4 + 19 bytes"}}, "out": []}, {"set": {"s1": {"hide": false, "g": "b", "d": ["slot 1:  offset 4060  length 17"]}, "r1": {"hide": false, "g": "d", "d": ["bob  (17 B)"]}, "h": {"d": ["slot_count = 2", "free_space_offset = 4060"]}, "fr": {"d": ["4060 - 16 = 4044 bytes"]}, "note": {"text": "records are not all the same size"}}, "out": []}, {"set": {"s2": {"hide": false, "g": "b", "d": ["slot 2:  offset 4041  length 19"]}, "r2": {"hide": false, "g": "d", "d": ["carol  (19 B)"]}, "h": {"d": ["slot_count = 3", "free_space_offset = 4041"]}, "fr": {"d": ["4041 - 20 = 4021 bytes"]}, "note": {"text": ""}}, "out": []}, {"set": {"s1": {"g": "c", "d": ["slot 1:  offset 4060  length 17  TOMBSTONE"]}, "r1": {"g": "x", "d": ["bob  (17 B)  bytes left in place"]}, "h": {"d": ["slot_count = 3", "free_space_offset = 4041"]}, "fr": {"d": ["4041 - 20 = 4021 bytes"]}, "note": {"text": "delete = flip one bit"}}, "out": []}, {"set": {"s1": {"g": "d", "d": ["slot 1:  offset 4060  length 16"]}, "r1": {"g": "d", "d": ["ed  (16 B)   + 1 B now wasted"]}, "h": {"d": ["slot_count = 3", "free_space_offset = 4041"]}, "fr": {"d": ["4041 - 20 = 4021 bytes"]}, "note": {"text": "slot reused, header unchanged"}}, "out": []}, {"set": {"s3": {"hide": false, "g": "b", "d": ["slot 3:  offset 4018  length 23"]}, "r3": {"hide": false, "g": "d", "d": ["frederick  (23 B)"]}, "h": {"d": ["slot_count = 4", "free_space_offset = 4018"]}, "fr": {"d": ["4018 - 24 = 3994 bytes"]}, "note": {"text": "new slot at the end"}}, "out": []}]}</script>
+    <div class="stepper-stage" role="group" aria-label="Inserting, deleting and reusing space in a slotted page"></div>
+    <ol class="stepper-steps">
+      <li><strong>An empty page.</strong> The header says there are no slots, and the record area starts at the very end of the page (offset 4096). The free space is everything between the header and that point.</li>
+      <li><strong>Insert alice.</strong> The row serializes to 19 bytes (4 + 2 + 5 + 8). No tombstone exists, so a new slot is appended and the record is written 19 bytes before the end of the page, at offset 4077. The header moves <code>free_space_offset</code> down to match.</li>
+      <li><strong>Insert bob.</strong> 17 bytes, two fewer than alice because the name is two characters shorter. The slot records the exact length, so each record takes only the bytes it needs and the next one starts right below it.</li>
+      <li><strong>Insert carol.</strong> A third slot and a third record. Free space is now 4041 - 20 = 4021 bytes.</li>
+      <li><strong>Delete bob.</strong> Only bit 15 of the slot's length is set. The length (17) and the offset are kept, and the bytes of the record are not touched. The slot now remembers that 17 bytes at offset 4060 are available.</li>
+      <li><strong>Insert ed.</strong> 16 bytes. <code>insertRecord</code> first looks for a tombstoned slot whose preserved length is at least 16. Slot 1 has 17, so the new record is written at the old offset and the length becomes 16. The extra byte stays inside the slot but is lost: records have no spare room recorded, and the page is never compacted.</li>
+      <li><strong>Insert frederick.</strong> 23 bytes. No tombstone is left, so a new slot is appended and the record goes below carol, at 4041 - 23 = 4018. If the page could not hold 4 + 23 bytes, <code>insertRecord</code> would return nothing and the table would move on to a new page.</li>
+    </ol>
+    <figcaption><span class="tree-legend d"></span>record. <span class="tree-legend c"></span>tombstoned slot. <span class="tree-legend x"></span>dead record bytes. Schema: <code>(id INT, name VARCHAR(20), balance DOUBLE)</code>. A row takes <code>14 + length(name)</code> bytes.</figcaption>
+    </figure>
+    <p>The rules <code>insertRecord</code> applies, in order:</p>
+    <ol>
+      <li><strong>Reuse a tombstoned slot</strong> whose remembered length is at least as large as the new record. The record is written at the slot's old offset and the slot gets the new, possibly smaller, length. A larger record cannot take it.</li>
+      <li>Otherwise <strong>append a new slot</strong> and write the record just below the others, if <code>4 + size</code> bytes of free space remain.</li>
+      <li>Otherwise <strong>fail</strong>. The caller moves on to another page.</li>
+    </ol>
+    <div class="aside"><p>The page is never compacted. When a smaller record reuses a larger slot, or a record is updated in place to a smaller size, the difference stays inside the slot and cannot be used again until the slot itself is reused. The trade is simplicity, since no record ever has to move, at the cost of some wasted space in tables with many variable-length updates.</p></div>
+
+    <h2 id="inserting">Inserting, updating and deleting</h2>
+    <p>Rows are added to the <strong>end</strong> of the table. <code>insertRow</code> serializes the row, then write-latches the table's last page and tries to place the record there. If the page is full, the heap appends a page and tries again:</p>
+    <figure class="stepper-figure">
+    <script type="application/json" class="stepper-data">{"kind": "scene", "w": 780, "h": 330, "label": "Inserting into a full last page appends a new page", "items": [{"id": "hdr", "type": "box", "x": 10, "y": 36, "w": 220, "h": 120, "k": "Header page", "d": ["first_page_id -> P1", "last_page_id  -> P2", "page_count    2"], "g": "a", "kf": 18, "left": true}, {"id": "p1", "type": "box", "x": 262, "y": 36, "w": 140, "h": 120, "k": "Page P1", "d": ["next: P2", "(full)"], "g": "none", "kf": 18}, {"id": "p2", "type": "box", "x": 432, "y": 36, "w": 140, "h": 120, "k": "Page P2", "d": ["next: none", "(full)"], "g": "none", "kf": 18}, {"id": "p3", "type": "box", "x": 602, "y": 36, "w": 140, "h": 120, "k": "Page P3", "d": ["(not yet)"], "g": "none", "kf": 18, "hide": true}, {"id": "a12", "type": "arrow", "x1": 402, "y1": 96, "x2": 432, "y2": 96}, {"id": "a23", "type": "arrow", "x1": 572, "y1": 96, "x2": 602, "y2": 96, "hide": true}, {"id": "last", "type": "arrow", "x1": 120, "y1": 156, "x2": 502, "y2": 160, "dash": true, "label": "last_page_id", "lx": 300, "ly": 186, "color": "stamp"}, {"id": "st", "type": "text", "x": 10, "y": 250, "text": "insertRow(row)", "size": 22}, {"id": "st2", "type": "text", "x": 10, "y": 280, "text": "", "size": 19, "mono": true}], "steps": [{"set": {"p2": {"g": "b"}, "st2": {"text": "serialize -> 20 B; IX table lock; write-latch last page P2"}}, "out": []}, {"set": {"p2": {"g": "c"}, "st2": {"text": "insertRecord(P2) -> no room: returns nullopt"}}, "out": []}, {"set": {"p2": {"g": "none"}, "p3": {"hide": false, "g": "d", "d": ["empty", "next: none"]}, "st2": {"text": "appendNewDataPage: newPage(\"table_users\") -> P3"}}, "out": []}, {"set": {"a23": {"hide": false}, "p2": {"d": ["next: P3", "(full)"]}, "st2": {"text": "P2.next_page_id = P3  (under P2's write latch)"}}, "out": []}, {"set": {"hdr": {"d": ["first_page_id -> P1", "last_page_id  -> P3", "page_count    3"]}, "last": {"x2": 672, "y2": 160}, "st2": {"text": "header: last_page_id = P3, page_count = 3"}}, "out": []}, {"set": {"p3": {"g": "d", "d": ["slot 0 = new row", "next: none"]}, "st2": {"text": "retry insertRecord(P3) -> slot 0  =>  RID {P3, 0}"}}, "out": []}]}</script>
+    <div class="stepper-stage" role="group" aria-label="Inserting into a full last page appends a new page"></div>
+    <ol class="stepper-steps">
+      <li><strong>Start.</strong> <code>insertRow</code> serializes the row (here 20 bytes), takes the table's intention-exclusive lock when there is a transaction, and write-latches <em>only the last page</em>, the one named by <code>last_page_id</code>. It never goes looking for room in earlier pages.</li>
+      <li><strong>The page is full.</strong> <code>insertRecord</code> found no usable tombstone and not enough free space for 4 + 20 bytes, so it returns nothing. The insert releases its latch on P2, because the next step needs to write to it.</li>
+      <li><strong>A new page.</strong> The buffer pool allocates one more page in the table's file and the page is initialised as an empty heap page (no slots, no next page).</li>
+      <li><strong>Link it.</strong> P2's <code>next_page_id</code> is set to the new page, so a scan that follows the chain will now reach P3.</li>
+      <li><strong>Update the header.</strong> <code>last_page_id</code> and <code>page_count</code> are rewritten on the header page, and the heap remembers the new last page in memory.</li>
+      <li><strong>Retry.</strong> The insert loops back and tries the last page again. P3 is empty, so the record fits in slot 0 and the new RID is <code>{P3, 0}</code>.</li>
+    </ol>
+    <figcaption>There is no free-space map: free room in earlier pages left by deletes is not searched for. Only the last page is tried.</figcaption>
+    </figure>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Operation</th><th>What happens</th><th>RID</th></tr></thead>
+      <tbody>
+        <tr><td><code>insertRow</code></td><td>Serialize and place the record in the last page, appending a page if needed.</td><td>new</td></tr>
+        <tr><td><code>getRow</code></td><td>Read the slot, take its recorded length, and deserialize that many bytes. Fails with <code>RecordNotFound</code> for a tombstone or a bad slot.</td><td>unchanged</td></tr>
+        <tr><td><code>updateRow</code></td><td>If the new row fits within the slot's current length, overwrite in place. Otherwise insert the new version and then tombstone the old one.</td><td>same if it fits, else new</td></tr>
+        <tr><td><code>deleteRow</code></td><td>Tombstone the slot. The bytes stay until the slot is reused.</td><td>gone</td></tr>
+      </tbody>
+    </table></div>
+    <p>Two details matter when reading this code. First, a relocating update inserts the new copy <em>before</em> removing the old one. There is no write-ahead log to make the two steps atomic, and a briefly duplicated row is a better failure than a lost one. Second, only the last page is ever tried, so space freed by deletes in earlier pages is not found by later inserts. It is reused only when that page happens to be the last one. There is no free-space map yet.</p>
+
+    <h2 id="traversal">Traversing the rows</h2>
+    <p>A scan walks the chain from the start. <code>beginScan</code> returns the header's <code>first_page_id</code>, and then <code>scanPage</code> reads <em>one page</em> at a time: it visits the slots in order, skips tombstones, deserializes the live records, and returns them together with the page's <code>next_page_id</code>. The caller asks for that page next, until the id is the invalid sentinel.</p>
+    <figure class="stepper-figure">
+    <script type="application/json" class="stepper-data">{"kind": "scene", "w": 780, "h": 330, "label": "Walking the page chain and reading the live rows", "items": [{"id": "hdr", "type": "box", "x": 10, "y": 30, "w": 160, "h": 70, "k": "Header page", "d": ["first_page_id -> P1"], "g": "a", "kf": 17}, {"id": "pgP1", "type": "box", "x": 210, "y": 24, "w": 160, "h": 172, "k": "Page P1   next: P2", "g": "none", "kf": 15}, {"id": "sP10", "type": "box", "x": 222, "y": 56, "w": 136, "h": 34, "d": ["slot 0: alice"], "g": "none"}, {"id": "sP11", "type": "box", "x": 222, "y": 100, "w": 136, "h": 34, "d": ["slot 1: tombstone"], "g": "c"}, {"id": "sP12", "type": "box", "x": 222, "y": 144, "w": 136, "h": 34, "d": ["slot 2: carol"], "g": "none"}, {"id": "pgP2", "type": "box", "x": 390, "y": 24, "w": 160, "h": 172, "k": "Page P2   next: P3", "g": "none", "kf": 15}, {"id": "sP20", "type": "box", "x": 402, "y": 56, "w": 136, "h": 34, "d": ["slot 0: dave"], "g": "none"}, {"id": "sP21", "type": "box", "x": 402, "y": 100, "w": 136, "h": 34, "d": ["slot 1: erin"], "g": "none"}, {"id": "sP22", "type": "box", "x": 402, "y": 144, "w": 136, "h": 34, "d": ["slot 2: finn"], "g": "none"}, {"id": "pgP3", "type": "box", "x": 570, "y": 24, "w": 160, "h": 172, "k": "Page P3   next: none", "g": "none", "kf": 15}, {"id": "sP30", "type": "box", "x": 582, "y": 56, "w": 136, "h": 34, "d": ["slot 0: grace"], "g": "none"}, {"id": "sP31", "type": "box", "x": 582, "y": 100, "w": 136, "h": 34, "d": ["slot 1: tombstone"], "g": "c"}, {"id": "sP32", "type": "box", "x": 582, "y": 144, "w": 136, "h": 34, "d": ["(no slot)"], "g": "none", "dash": true}, {"id": "a1", "type": "arrow", "x1": 170, "y1": 65, "x2": 210, "y2": 65, "color": "stamp"}, {"id": "n12", "type": "arrow", "x1": 370, "y1": 110, "x2": 390, "y2": 110}, {"id": "n23", "type": "arrow", "x1": 550, "y1": 110, "x2": 570, "y2": 110}, {"id": "end", "type": "text", "x": 700, "y": 220, "text": "next = none", "size": 18, "anchor": "end", "color": "stamp", "hide": true}, {"id": "st", "type": "text", "x": 10, "y": 250, "text": "", "size": 19, "mono": true}, {"id": "st2", "type": "text", "x": 10, "y": 280, "text": "", "size": 19, "mono": true}], "steps": [{"set": {"hdr": {"g": "b"}, "st": {"text": "beginScan() -> table lock (IS)"}, "st2": {"text": "next_page_ = P1"}}, "out": []}, {"set": {"hdr": {"g": "a"}, "pgP1": {"g": "b"}, "sP10": {"g": "d"}, "sP11": {"g": "x"}, "sP12": {"g": "d"}, "st": {"text": "scanPage(P1): slots 0..2 in order"}, "st2": {"text": "next_page_ = P2"}}, "out": ["alice", "carol"]}, {"set": {"pgP1": {"g": "none"}, "pgP2": {"g": "b"}, "sP20": {"g": "d"}, "sP21": {"g": "d"}, "sP22": {"g": "d"}, "st": {"text": "scanPage(P2): slots 0..2 in order"}, "st2": {"text": "next_page_ = P3"}}, "out": ["dave", "erin", "finn"]}, {"set": {"pgP2": {"g": "none"}, "pgP3": {"g": "b"}, "sP30": {"g": "d"}, "end": {"hide": false}, "st": {"text": "scanPage(P3): slot 0"}, "st2": {"text": "next_page_ = (none)"}}, "out": ["grace"]}, {"set": {"pgP3": {"g": "none"}, "st": {"text": "next_page_ is the sentinel: scan finished"}, "st2": {"text": "no more pages"}}, "out": []}], "outLabel": "Rows returned, in order:"}</script>
+    <div class="stepper-stage" role="group" aria-label="Walking the page chain and reading the live rows"></div>
+    <ol class="stepper-steps">
+      <li><strong>Start.</strong> <code>beginScan</code> takes the table-level lock when there is a transaction and returns the header's <code>first_page_id</code>. Nothing has been read from a data page yet.</li>
+      <li><strong>Read page P1.</strong> <code>scanPage</code> visits the slots in order. Slot 1 is a tombstone and is skipped without being decoded. The two live records are deserialized into rows, and the page reports its <code>next_page_id</code>.</li>
+      <li><strong>Follow the link.</strong> The caller asked for the page that P1 named. All three slots on P2 are live.</li>
+      <li><strong>The last page.</strong> One record. Its <code>next_page_id</code> holds the invalid-page sentinel, so the caller knows this is the end of the chain.</li>
+      <li><strong>Done.</strong> Rows came back in page-chain order, and within a page in slot order: the order of the chain, not of any column. The tombstone never appeared. A scan reads each page once.</li>
+    </ol>
+    <figcaption><span class="tree-legend b"></span>page being read. <span class="tree-legend d"></span>live row returned. <span class="tree-legend x"></span>tombstone skipped. </figcaption>
+    </figure>
+    <p>This is what <a href="execution-model.html#seq-scan">the sequential scan executor</a> uses. A scan may also carry a predicate, which <code>scanPage</code> evaluates on each record while the page is held, returning only matching rows and locking only those. There is also a simpler cursor, <code>TableIterator</code>, which steps through every live row one at a time and is what the catalog uses to read its own tables. Reading one row by RID, with <code>getRow</code>, is a single page fetch.</p>
+    <p>The order of a scan is the order of the page chain and, inside a page, the order of the slots. It is not the order of any column, and it changes as slots are reused.</p>
+
+    <h2 id="api">The TableHeap interface</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Call</th><th>Purpose</th></tr></thead>
+      <tbody>
+        <tr><td><code>TableHeap::create(bpm, schema, file)</code></td><td>Allocates the header page and the first data page, writes the schema into the header.</td></tr>
+        <tr><td><code>TableHeap::open(bpm, table_id, file)</code></td><td>Reopens a table from its header page and rebuilds the schema. Fails with <code>TableCorrupted</code> if the magic, version or record size is wrong.</td></tr>
+        <tr><td><code>insertRow</code>, <code>getRow</code>, <code>updateRow</code>, <code>deleteRow</code></td><td>Row-level operations, addressed by RID.</td></tr>
+        <tr><td><code>beginScan</code>, <code>scanPage</code></td><td>Predicate-aware page-at-a-time scan used by the executors.</td></tr>
+        <tr><td><code>begin()</code></td><td>A <code>TableIterator</code> over every live row.</td></tr>
+      </tbody>
+    </table></div>
+    <p>Every operation optionally takes the statement's transaction. With one, the heap takes the table-level intention lock, locks the rows it reads or writes, and records the old version of each row it changes so the change can be undone. Without one, nothing is locked. The locking rules are described in the <a href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/transactions.md">transactions guide</a>.</p>
+    <script src="../assets/rough.js"></script>
+    <script src="../assets/tree.js"></script>
+    <script src="../assets/stepper.js"></script>
+
+  </main>
+  <aside class="docs-toc" aria-label="In this page">
+    <p class="toc-title">In this page</p>
+    <ul><li><a href="#where">Where it sits</a></li><li><a href="#schema">Schemas, values and rows</a></li><li><a href="#table">The structure of a table</a></li><li><a href="#page">The structure of a page</a></li><li><a href="#varlen">Variable-length records</a></li><li><a href="#inserting">Inserting, updating and deleting</a></li><li><a href="#traversal">Traversing the rows</a></li><li><a href="#api">The TableHeap interface</a></li></ul>
+  </aside>
+</div>
+<footer class="site-footer">
+  <div class="wrap wide"><p>DabbaDB is a learning project and is not production-ready.</p></div>
+</footer>
+<script src="../assets/site.js"></script>
+</body>
+</html>

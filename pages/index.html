@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DabbaDB, a toy SQL database in C++</title>
+<meta name="description" content="DabbaDB is a SQL database written in C++ from scratch, built to make each layer of a database concrete and readable.">
+<link rel="icon" type="image/png" href="assets/favicon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Caveat:wght@600;700&family=JetBrains+Mono:wght@400;600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="index.html"><img src="assets/dabbadb_icon_logo.png" alt="" width="44" height="44">DabbaDB</a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="docs/index.html">Docs</a>
+      <a href="https://github.com/ashwinhprasad/DabbaDB">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+  <div class="wrap">
+    <div class="hero">
+      <div class="hero-copy">
+        <h1>A SQL database, built from scratch, one layer at a time.</h1>
+        <p class="lede">DabbaDB is a toy database in C++. I wrote it to learn how databases work after the CMU database lectures, so every layer is small enough to read in an afternoon.</p>
+        <p>It is not production-ready, and the <span class="stamp">FRAGILE</span> sticker on the box is honest.</p>
+        <div class="actions">
+          <a class="btn" href="docs/quickstart.html">Build it from source</a>
+          <a class="btn plain" href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/architecture.md">Read the architecture</a>
+        </div>
+      </div>
+
+      <figure class="stack-figure">
+        <figcaption class="note">follow one UPDATE down through the box:</figcaption>
+        <div>
+          <p class="sql-trace" id="sql-trace" aria-live="off"></p>
+          <ol class="stack" id="stack">
+            <li><button class="layer" type="button" aria-expanded="false"
+              data-title="Server and client"
+              data-text="A gRPC server, an interactive SQL prompt, and a small web UI. One binary: serve in one terminal, connect from another."
+              data-href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/server-and-client.md">Server and client <small>gRPC, SQL prompt, web UI</small></button></li>
+            <li><button class="layer" type="button" aria-expanded="false"
+              data-title="Parser, binder, planner"
+              data-text="Turns SQL text into a typed, name-resolved logical plan. Syntax errors point at the exact spot in the statement."
+              data-href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/planner/README.md">Parser, binder, planner <small>SQL to a plan</small></button></li>
+            <li><button class="layer" type="button" aria-expanded="false"
+              data-title="Execution"
+              data-text="Volcano-style pull executors: SeqScan, Filter, Project, Insert, Update and Delete, with predicates pushed down into the scan."
+              data-href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/execution/README.md">Execution <small>pull-based executors</small></button></li>
+            <li><button class="layer" type="button" aria-expanded="false"
+              data-title="Transactions"
+              data-text="Pessimistic multigranularity locking (IS, IX, S, SIX, X), repeatable read, rollback, and a deadlock-detector skeleton."
+              data-href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/transactions.md">Transactions <small>locks and rollback</small></button></li>
+            <li><button class="layer" type="button" aria-expanded="false"
+              data-title="Catalog"
+              data-text="A system catalog that stores its own metadata in ordinary heap tables, so the database describes itself."
+              data-href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/catalog/README.md">Catalog <small>tables about tables</small></button></li>
+            <li><button class="layer" type="button" aria-expanded="false"
+              data-title="Access methods"
+              data-text="Typed schemas and rows, stored in slotted-page heap files."
+              data-href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/access_method/README.md">Access methods <small>schemas, rows, heap files</small></button></li>
+            <li><button class="layer" type="button" aria-expanded="false"
+              data-title="Storage"
+              data-text="A disk manager, a page directory, a clock-replacement buffer pool, and RAII page guards that unpin pages for you."
+              data-href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/storage/README.md">Storage <small>disk, pages, buffer pool</small></button></li>
+          </ol>
+        </div>
+        <div class="layer-note" id="layer-note">
+          <h3></h3>
+          <p></p>
+          <a href="#">Read the docs for this layer</a>
+        </div>
+      </figure>
+    </div>
+
+    <section class="inside" aria-labelledby="try">
+      <h2 id="try">What it looks like</h2>
+      <p>Start the server, connect from a second terminal, and talk SQL.</p>
+      <div class="code"><pre><span class="out">DabbaDB 0.1 at 127.0.0.1:7878
+Type \? for help, \q to quit. End a statement with ';'.</span>
+<span class="prompt">dabbadb&gt;</span> CREATE TABLE t (id INT, name VARCHAR(10));
+<span class="out">CREATE TABLE (1.15 ms)</span>
+<span class="prompt">dabbadb&gt;</span> INSERT INTO t VALUES (1, 'Alice'), (2, 'Bob');
+<span class="out">INSERT 2 (0.63 ms)</span>
+<span class="prompt">dabbadb&gt;</span> SELECT * FROM t;
+<span class="out"> id | name
+----+-------
+  1 | Alice
+  2 | Bob
+(2 rows) (0.47 ms)</span></pre></div>
+      <p><a class="btn" href="docs/quickstart.html">Build it and try it</a></p>
+    </section>
+
+    <section class="inside" aria-labelledby="why">
+      <h2 id="why">What you can read here</h2>
+      <dl>
+        <dt>Documentation</dt>
+        <dd>Every layer has its own write-up, from the disk manager up to the planner. Start at the <a href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/index.md">docs index</a> or the <a href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/architecture.md">stack diagram</a>.</dd>
+        <dt>Tests</dt>
+        <dd>Unit, end-to-end and stress tests, including predicate pushdown for UPDATE and DELETE. See <a href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/running-tests.md">running tests</a>.</dd>
+        <dt>Source</dt>
+        <dd>The code is on <a href="https://github.com/ashwinhprasad/DabbaDB">GitHub</a>, built with Docker so nothing else needs installing.</dd>
+      </dl>
+    </section>
+  </div>
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <p>Thanks to the <a href="https://www.youtube.com/@CMUDatabaseGroup">CMU Database Group</a> for the lectures, and to <em>Database Systems: The Complete Book</em> by Jeffrey D. Ullman et al.</p>
+  </div>
+</footer>
+<script src="assets/site.js"></script>
+</body>
+</html>

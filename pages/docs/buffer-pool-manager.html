@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Buffer Pool Manager | DabbaDB docs</title>
+<meta name="description" content="How DabbaDB caches pages in memory: frames, page guards, the clock replacement policy and flushing.">
+<link rel="icon" type="image/png" href="../assets/favicon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Caveat:wght@600;700&family=JetBrains+Mono:wght@400;600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body class="docs-page">
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap wide">
+    <a class="brand" href="../index.html"><img src="../assets/dabbadb_icon_logo.png" alt="" width="44" height="44">DabbaDB</a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="index.html" aria-current="page">Docs</a>
+      <a href="https://github.com/ashwinhprasad/DabbaDB">GitHub</a>
+    </nav>
+  </div>
+</header>
+<div class="wrap wide docs-layout">
+  <aside class="docs-side">
+    <details class="docs-menu" id="docs-menu" open>
+      <summary>Menu</summary>
+      <nav class="docs-nav" aria-label="Documentation">
+        <ul><li><a href="../index.html">Home</a></li></ul>
+        <h2>Getting started</h2>
+        <ul><li><a href="index.html">Overview</a></li><li><a href="quickstart.html">Quickstart</a></li></ul>
+        <h2>Frontend</h2>
+        <ul>
+          <li><a href="server-and-client.html">Server and client</a></li>
+          <li><a href="parser.html">DabbaDB Parser</a></li>
+          <li><a href="binder.html">DabbaDB Binder</a></li>
+        </ul>
+        <h2>Planning</h2>
+        <ul>
+          <li><a href="logical-planner.html">Logical Planner</a></li>
+          <li><a href="logical-optimizer.html">Logical Optimiser</a></li>
+          <li><a href="physical-planner.html">Physical Planner</a></li>
+        </ul>
+        <h2>Query Execution</h2>
+        <ul>
+          <li><a href="execution-model.html">Execution Model</a></li>
+        </ul>
+        <h2>Storage</h2>
+        <ul>
+          <li><a href="access-methods.html">Access Methods</a></li>
+          <li><a href="buffer-pool-manager.html" aria-current="page">Buffer Pool Manager</a></li>
+          <li><a href="disk-manager.html">Disk Manager</a></li>
+        </ul>
+        <h2>Project</h2>
+        <ul>
+          <li><a href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/running-tests.md">Running tests</a></li>
+          <li><a href="https://github.com/ashwinhprasad/DabbaDB">Source code</a></li>
+        </ul>
+      </nav>
+    </details>
+  </aside>
+  <main id="main" class="doc">
+    <h1>Buffer Pool Manager</h1>
+    <p class="lede">Reading a page from disk is thousands of times slower than reading it from memory. The buffer pool keeps recently used pages in a fixed number of in-memory frames, hands them out to the layers above, and decides what to throw out when it needs room.</p>
+
+    <h2 id="why">Why it exists</h2>
+    <div class="exec-stack">
+      <div class="exec-layer"><strong>Access methods</strong><span>Ask for a page by its logical id and use it through a guard. <a href="access-methods.html">Access Methods</a>.</span></div>
+      <div class="exec-layer hot"><strong>Buffer pool manager</strong><span>Frames, a page table, pins, latches, a clock, dirty tracking. This page.</span></div>
+      <div class="exec-layer"><strong>Page directory</strong><span>Turns a logical page id into a file and a page number.</span></div>
+      <div class="exec-layer"><strong>Disk manager</strong><span>Reads and writes one 4096-byte page of a file. <a href="disk-manager.html">Disk Manager</a>.</span></div>
+    </div>
+    <p>Nothing above the pool ever sees a file or a byte offset. It only has <code>LogicalPageId</code>s, which are unique across the database, and the pool does the rest. The pool owns a fixed array of <strong>frames</strong> (128 by default, which is 512 KiB), and each frame holds at most one page at a time.</p>
+    <figure class="stepper-figure">
+    <script type="application/json" class="stepper-data">{"kind": "scene", "w": 780, "h": 430, "label": "The buffer pool: frames, the page table and the clock hand", "items": [{"id": "t1", "type": "text", "x": 20, "y": 26, "text": "buffer pool: 4 frames (the real one has 128)", "size": 20}, {"id": "f0", "type": "box", "x": 20, "y": 40, "w": 170, "h": 104, "k": "Frame 0", "d": ["page: P7", "pin: 0   ref: 1", "dirty: no"], "g": "a", "kf": 18}, {"id": "f1", "type": "box", "x": 208, "y": 40, "w": 170, "h": 104, "k": "Frame 1", "d": ["page: P3", "pin: 1   ref: 1", "dirty: no"], "g": "b", "kf": 18}, {"id": "f2", "type": "box", "x": 396, "y": 40, "w": 170, "h": 104, "k": "Frame 2", "d": ["page: P9", "pin: 0   ref: 0", "dirty: yes"], "g": "c", "kf": 18}, {"id": "f3", "type": "box", "x": 584, "y": 40, "w": 170, "h": 104, "k": "Frame 3", "d": ["page: P4", "pin: 0   ref: 1", "dirty: no"], "g": "a", "kf": 18}, {"id": "hand", "type": "text", "x": 105, "y": 170, "text": "^ clock_hand_", "size": 19, "anchor": "middle", "color": "stamp"}, {"id": "pt", "type": "box", "x": 20, "y": 196, "w": 370, "h": 112, "k": "page_table_   (logical page id -> frame)", "d": ["P7 -> F0", "P3 -> F1", "P9 -> F2", "P4 -> F3"], "g": "none", "kf": 17, "left": true}, {"id": "misc", "type": "box", "x": 410, "y": 196, "w": 350, "h": 112, "k": "bookkeeping", "d": ["free_list_ : [ ]  (every frame is in use)", "loading_   : { }", "pool latch: guards all of the above"], "g": "none", "kf": 17, "left": true}, {"id": "lg", "type": "text", "x": 20, "y": 340, "text": "each frame also has its own shared/exclusive content latch, which is not part of this picture", "size": 17}], "static": true}</script>
+    <div class="stepper-stage" role="img" aria-label="The buffer pool: frames, the page table and the clock hand"></div>
+    <figcaption><span class="tree-legend b"></span>pinned: someone holds a guard, so the frame cannot be evicted. <span class="tree-legend c"></span>dirty: changed since it was read, must be written back before reuse. <span class="tree-legend a"></span>clean and unpinned: a candidate for eviction. <code>ref</code> is the clock's reference bit, set when a page is hit and cleared as the clock hand passes.</figcaption>
+    </figure>
+    <h2 id="structure">What a frame holds</h2>
+    <p>Each <code>Frame</code> is the 4096-byte page plus the bookkeeping needed to share it safely:</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Field</th><th>Meaning</th><th>Guarded by</th></tr></thead>
+      <tbody>
+        <tr><td><code>page</code></td><td>The page's bytes.</td><td>the frame's own latch</td></tr>
+        <tr><td><code>logical_page_id</code>, <code>location</code></td><td>Which page is here and where it lives on disk. The location is remembered so a flush never has to ask the directory.</td><td>the pool latch</td></tr>
+        <tr><td><code>pin_count</code></td><td>How many guards hold this frame. A pinned frame is never evicted. A plain integer, not an atomic, so "is it unpinned" and "claim it" can be one step.</td><td>the pool latch</td></tr>
+        <tr><td><code>reference_bit</code></td><td>Set when the page is hit, cleared by the clock hand.</td><td>the pool latch</td></tr>
+        <tr><td><code>valid</code></td><td>The frame holds a page (false when free or being loaded).</td><td>the pool latch</td></tr>
+        <tr><td><code>is_dirty</code></td><td>The page changed since it was read or last written.</td><td>atomic</td></tr>
+        <tr><td><code>latch</code></td><td>A shared/exclusive lock on the page's <em>content</em>.</td><td></td></tr>
+      </tbody>
+    </table></div>
+    <p>Around the frames the pool keeps a <code>page_table_</code> (logical id to frame), a free list, the clock hand, and the set <code>loading_</code> of pages being read right now. They are all protected by one mutex, the <strong>pool latch</strong>.</p>
+
+    <h2 id="guards">Page guards</h2>
+    <p>Callers do not get a page. They get a <strong>guard</strong>, a move-only object that pins the frame and holds its latch for as long as it lives, and releases both when it goes out of scope.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Call</th><th>Returns</th><th>Latch</th></tr></thead>
+      <tbody>
+        <tr><td><code>fetchRead(id)</code></td><td><code>ReadPageGuard</code></td><td>shared: many readers at once</td></tr>
+        <tr><td><code>fetchWrite(id)</code></td><td><code>WritePageGuard</code></td><td>exclusive: one writer, no readers</td></tr>
+        <tr><td><code>newPage(file)</code></td><td><code>WritePageGuard</code></td><td>exclusive; a fresh zero-filled page in the named file</td></tr>
+      </tbody>
+    </table></div>
+    <p>The heap uses them like this. Nothing is ever freed by hand:</p>
+    <div class="code"><pre>auto guard_result = bpm_-&gt;fetchWrite(rid.page_id);
+if (guard_result.isErr()) return guard_result.error();
+auto guard = guard_result.take();                 // pinned + exclusively latched
+
+heap_page::deleteRecord(guard.mutablePage(), rid.slot_num);  // mutablePage() marks it dirty
+return ok();                                      // guard destroyed: latch released, pin dropped</pre></div>
+    <p><code>page()</code> reads without marking the page dirty and <code>mutablePage()</code> marks it dirty, so the code looks before it writes (a failed update must not dirty the page). <code>drop()</code> releases a guard early. A write guard must be dropped before taking another guard on the same page, because <em>fetching a page twice on one thread, or calling <code>flushPage(X)</code> while holding a write guard on X, deadlocks</em>. The pool must outlive every guard it hands out.</p>
+
+    <h2 id="fetch">Fetching a page</h2>
+    <p>There are two paths. On a <strong>hit</strong> the page is in the page table: the pool pins the frame, sets its reference bit, and returns. On a <strong>miss</strong> it has to load the page, which is where nearly all the care in this class goes.</p>
+    <ol>
+      <li><strong>Reserve.</strong> The page id is added to <code>loading_</code>. If another thread already reserved it, this one waits on a condition variable and then looks again. So a page is never read twice at once, and, more importantly, a slow loader can never install an old copy over a newer one that was loaded, changed, flushed and evicted while it slept.</li>
+      <li><strong>Resolve.</strong> The page directory is asked for the page's file and page number. This may touch the disk, so it happens without the pool latch.</li>
+      <li><strong>Claim a frame.</strong> Under the latch, <code>findVictim</code> chooses a frame. If it held a page, that page is removed from the page table, and the frame is pinned by the loader so nobody else can find or claim it.</li>
+      <li><strong>Write back, then read.</strong> With <em>no pool latch held</em>, a dirty victim page is written to its old location, and the wanted page is read into the frame. For <code>newPage</code> the frame is zero-filled instead of read, and installed already dirty so that the new page reaches disk even if nobody modifies it.</li>
+      <li><strong>Publish.</strong> The page table gets the new entry, the reservation is removed, and waiters are woken.</li>
+    </ol>
+    <p>If the disk read fails, the frame goes back on the free list and the reservation is cleared, so the failure does not leave a half-loaded frame behind. The figure runs the whole miss for a full pool:</p>
+    <figure class="stepper-figure">
+    <script type="application/json" class="stepper-data">{"kind": "scene", "w": 780, "h": 430, "label": "Loading page P12 into a full pool", "items": [{"id": "t1", "type": "text", "x": 20, "y": 26, "text": "buffer pool: 4 frames (the real one has 128)", "size": 20}, {"id": "f0", "type": "box", "x": 20, "y": 40, "w": 170, "h": 104, "k": "Frame 0", "d": ["page: P7", "pin: 0   ref: 1", "dirty: no"], "g": "a", "kf": 18}, {"id": "f1", "type": "box", "x": 208, "y": 40, "w": 170, "h": 104, "k": "Frame 1", "d": ["page: P3", "pin: 1   ref: 1", "dirty: no"], "g": "b", "kf": 18}, {"id": "f2", "type": "box", "x": 396, "y": 40, "w": 170, "h": 104, "k": "Frame 2", "d": ["page: P9", "pin: 0   ref: 0", "dirty: yes"], "g": "c", "kf": 18}, {"id": "f3", "type": "box", "x": 584, "y": 40, "w": 170, "h": 104, "k": "Frame 3", "d": ["page: P4", "pin: 0   ref: 1", "dirty: no"], "g": "a", "kf": 18}, {"id": "hand", "type": "text", "x": 105, "y": 170, "text": "^ clock_hand_", "size": 19, "anchor": "middle", "color": "stamp"}, {"id": "pt", "type": "box", "x": 20, "y": 196, "w": 370, "h": 112, "k": "page_table_   (logical page id -> frame)", "d": ["P7 -> F0", "P3 -> F1", "P9 -> F2", "P4 -> F3"], "g": "none", "kf": 17, "left": true}, {"id": "misc", "type": "box", "x": 410, "y": 196, "w": 350, "h": 112, "k": "bookkeeping", "d": ["free_list_ : [ ]  (every frame is in use)", "loading_   : { }", "pool latch: guards all of the above"], "g": "none", "kf": 17, "left": true}, {"id": "disk", "type": "box", "x": 20, "y": 330, "w": 740, "h": 62, "k": "disk  (found through the page directory and the disk manager)", "d": [""], "g": "none", "kf": 17, "dash": true}, {"id": "io", "type": "text", "x": 40, "y": 384, "text": "", "size": 19, "color": "stamp"}], "steps": [{"set": {"hand": {"x": 105}, "io": {"text": "fetchRead(P12): P12 is not in the page table"}}, "out": []}, {"set": {"misc": {"d": ["free_list_ : [ ]  (every frame is in use)", "loading_   : { P12 }", "pool latch: guards all of the above"]}, "io": {"text": "P12 reserved in loading_ ; page directory resolves P12 -> file + page (no latch held)"}}, "out": []}, {"set": {"hand": {"x": 669}, "f0": {"g": "a", "d": ["page: P7", "pin: 0   ref: 0", "dirty: no"]}, "f2": {"g": "d"}, "io": {"text": "findVictim: F0 ref 1 -> 0 (second chance) | F1 pinned, skip | F2 pin 0, ref 0 -> victim"}}, "out": []}, {"set": {"f2": {"g": "c", "d": ["page: (detached)", "pin: 1   ref: 0", "dirty: yes"]}, "pt": {"d": ["P7 -> F0", "P3 -> F1", "(P9 removed)", "P4 -> F3"]}, "disk": {"g": "c"}, "io": {"text": "F2 was dirty: write P9 back to disk first (pool latch not held)"}}, "out": []}, {"set": {"disk": {"g": "d"}, "f2": {"d": ["page: P12 (loading)", "pin: 1   ref: 0", "dirty: no"]}, "io": {"text": "read P12 from disk into F2"}}, "out": []}, {"set": {"disk": {"g": "none"}, "f2": {"g": "b", "d": ["page: P12", "pin: 1   ref: 0", "dirty: no"]}, "pt": {"d": ["P7 -> F0", "P3 -> F1", "P12 -> F2", "P4 -> F3"]}, "misc": {"d": ["free_list_ : [ ]  (every frame is in use)", "loading_   : { }", "pool latch: guards all of the above"]}, "io": {"text": "published: P12 -> F2 ; caller gets a ReadPageGuard (shared latch + pin)"}}, "out": []}, {"set": {"f2": {"g": "a", "d": ["page: P12", "pin: 0   ref: 0", "dirty: no"]}, "io": {"text": "guard destroyed: latch released, pin 1 -> 0"}}, "out": []}]}</script>
+    <div class="stepper-stage" role="group" aria-label="Loading page P12 into a full pool"></div>
+    <ol class="stepper-steps">
+      <li><strong>A miss.</strong> Someone calls <code>fetchRead(P12)</code>. The pool looks P12 up in <code>page_table_</code> under its latch and finds nothing, so the page has to come from disk.</li>
+      <li><strong>Reserve the load.</strong> P12 is added to <code>loading_</code>, so if another thread asks for P12 meanwhile it waits instead of loading it a second time. The page directory then translates P12 to a file and a page number, outside the pool latch.</li>
+      <li><strong>Pick a victim.</strong> The free list is empty, so the clock hand sweeps. F0 is unpinned but was used recently, so it gets a second chance: its reference bit is cleared and the hand moves on. F1 is pinned, so it is skipped. F2 is unpinned and its bit is 0: it is the victim. The hand stops after it.</li>
+      <li><strong>Detach and write back.</strong> Under the latch, F2 is removed from the page table and pinned by the loader, so nobody else can find or evict it. Its page was dirty, so P9 is written back to its file now. The pool latch is not held while the disk is written.</li>
+      <li><strong>Read the page.</strong> The 4096 bytes of P12 are read from disk straight into the frame. Still no pool latch held, which is safe because the frame is invisible to everyone else.</li>
+      <li><strong>Publish.</strong> P12 goes into the page table, the reservation is removed and waiting threads are woken. The caller takes the frame's shared latch and receives a <code>ReadPageGuard</code>. The pin count is 1.</li>
+      <li><strong>Done with it.</strong> When the guard goes out of scope the latch is released and the pin is dropped. The page stays cached in F2, unpinned, until the clock evicts it. A page the caller had changed would be marked dirty, to be written back the same way.</li>
+    </ol>
+    <figcaption><span class="tree-legend b"></span>pinned. <span class="tree-legend c"></span>dirty or being written back. <span class="tree-legend d"></span>the frame being chosen or filled. <span class="tree-legend a"></span>unpinned and clean. </figcaption>
+    </figure>
+
+    <h2 id="clock">Choosing a victim: the clock</h2>
+    <p>The pool must evict something when every frame is in use. DabbaDB uses the <strong>clock</strong> algorithm, an approximation of least-recently-used that needs only one bit per frame. The frames are arranged in a circle with a hand. <code>findVictim</code> works through these rules:</p>
+    <ol>
+      <li><strong>A free frame wins</strong>, if any. The clock never runs while one exists.</li>
+      <li><strong>Sweep the circle, up to twice.</strong> A pinned frame is skipped. An unpinned frame whose reference bit is set gets a <em>second chance</em>: the bit is cleared and the hand moves on. An unpinned frame whose bit is clear is the victim.</li>
+      <li><strong>Fallback sweep</strong> that ignores reference bits, taking any unpinned frame. This makes the answer exact: if some frame is unpinned right now, it will be found. (Without it, a frame touched again between the two sweeps could dodge eviction indefinitely and the pool would report "full" while having capacity.)</li>
+      <li><strong>Nothing is unpinned</strong>: fail with <code>BufferPoolFull</code>.</li>
+    </ol>
+    <p>The last case is an <em>error</em>, not a wait. If the pool blocked here, a caller that holds one page while fetching another, as a tree index does when it descends, could wait for a frame that only its own held pages occupy, and nothing would ever wake it.</p>
+
+    <h2 id="latching">Latching rules</h2>
+    <p>The pool has two kinds of lock and one rule that keeps them apart:</p>
+    <ul>
+      <li>The <strong>pool latch</strong> protects the page table, free list, clock hand, reservations and every frame's pin count and bookkeeping.</li>
+      <li>Each frame's <strong>content latch</strong> protects that page's bytes.</li>
+      <li><strong>The two are never nested.</strong> The pool latch is never held while taking or holding a content latch, and the reverse. Because of this, a deadlock between them is impossible by construction, and every disk read and write runs with the pool latch released. A guard releases its content latch first and only then takes the pool latch to drop the pin.</li>
+    </ul>
+    <p>A third rule protects the layers above. A thread must <strong>never block on a row or table lock while holding a page latch</strong>: latches are not part of the lock manager's waits-for graph, so "a latch holder waits for a lock holder, who waits for that latch" would be a deadlock nobody can see. The pool counts the page latches each thread holds, and the lock manager's blocking calls check the count; a debug build aborts on a violation. (The scan therefore uses only non-blocking lock attempts while it holds a page, and waits afterwards.)</p>
+
+    <h2 id="flushing">Dirty pages and flushing</h2>
+    <p>A page changed in memory has to get back to disk. Pages are written when they are evicted, and also when the pool is asked:</p>
+    <ul>
+      <li><code>flushPage(id)</code> writes one page if it is resident and dirty. <code>flushAll()</code> writes every dirty frame, then flushes the page directory and the disk manager's streams.</li>
+      <li>An optional <strong>background flusher</strong> wakes every 200 ms by default and writes dirty frames, skipping any frame currently write-latched, since it will be dirty again anyway. <code>Database</code> turns the flusher off and instead calls <code>flushAll()</code> after each statement that changed data, so what is on disk after a statement is deterministic.</li>
+    </ul>
+    <p>Writing a frame is done carefully. The pool pins the frame (otherwise it could be evicted and reloaded with another page, and the old page's address would receive the new page's bytes), takes the content latch in shared mode, copies the page and clears the dirty bit <em>while still holding the latch</em> so a concurrent write is not lost, releases the latch, and writes the copy with no lock held. If the write fails, the dirty bit is put back so a later flush retries, and the error is recorded.</p>
+    <p><code>stats()</code> reports hits, misses, evictions, dirty write-backs, and flush cycles and errors, which is how tests check that a page really was served from memory.</p>
+    <div class="aside"><p><strong>Durability.</strong> A write reaches the operating system's buffers but is never <code>fsync</code>ed, and there is no write-ahead log. The data survives the database process dying, not the machine losing power.</p></div>
+    <script src="../assets/rough.js"></script>
+    <script src="../assets/tree.js"></script>
+    <script src="../assets/stepper.js"></script>
+
+  </main>
+  <aside class="docs-toc" aria-label="In this page">
+    <p class="toc-title">In this page</p>
+    <ul><li><a href="#why">Why it exists</a></li><li><a href="#structure">What a frame holds</a></li><li><a href="#guards">Page guards</a></li><li><a href="#fetch">Fetching a page</a></li><li><a href="#clock">Choosing a victim: the clock</a></li><li><a href="#latching">Latching rules</a></li><li><a href="#flushing">Dirty pages and flushing</a></li></ul>
+  </aside>
+</div>
+<footer class="site-footer">
+  <div class="wrap wide"><p>DabbaDB is a learning project and is not production-ready.</p></div>
+</footer>
+<script src="../assets/site.js"></script>
+</body>
+</html>

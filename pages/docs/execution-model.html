@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Execution Model | DabbaDB docs</title>
+<meta name="description" content="How DabbaDB runs a physical plan: the Volcano iterator model, the sequential scan, the block nested loop join and the sort.">
+<link rel="icon" type="image/png" href="../assets/favicon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Caveat:wght@600;700&family=JetBrains+Mono:wght@400;600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body class="docs-page">
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap wide">
+    <a class="brand" href="../index.html"><img src="../assets/dabbadb_icon_logo.png" alt="" width="44" height="44">DabbaDB</a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="index.html" aria-current="page">Docs</a>
+      <a href="https://github.com/ashwinhprasad/DabbaDB">GitHub</a>
+    </nav>
+  </div>
+</header>
+<div class="wrap wide docs-layout">
+  <aside class="docs-side">
+    <details class="docs-menu" id="docs-menu" open>
+      <summary>Menu</summary>
+      <nav class="docs-nav" aria-label="Documentation">
+        <ul><li><a href="../index.html">Home</a></li></ul>
+        <h2>Getting started</h2>
+        <ul><li><a href="index.html">Overview</a></li><li><a href="quickstart.html">Quickstart</a></li></ul>
+        <h2>Frontend</h2>
+        <ul>
+          <li><a href="server-and-client.html">Server and client</a></li>
+          <li><a href="parser.html">DabbaDB Parser</a></li>
+          <li><a href="binder.html">DabbaDB Binder</a></li>
+        </ul>
+        <h2>Planning</h2>
+        <ul>
+          <li><a href="logical-planner.html">Logical Planner</a></li>
+          <li><a href="logical-optimizer.html">Logical Optimiser</a></li>
+          <li><a href="physical-planner.html">Physical Planner</a></li>
+        </ul>
+        <h2>Query Execution</h2>
+        <ul>
+          <li><a href="execution-model.html" aria-current="page">Execution Model</a></li>
+        </ul>
+        <h2>Storage</h2>
+        <ul>
+          <li><a href="access-methods.html">Access Methods</a></li>
+          <li><a href="buffer-pool-manager.html">Buffer Pool Manager</a></li>
+          <li><a href="disk-manager.html">Disk Manager</a></li>
+        </ul>
+        <h2>Project</h2>
+        <ul>
+          <li><a href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/running-tests.md">Running tests</a></li>
+          <li><a href="https://github.com/ashwinhprasad/DabbaDB">Source code</a></li>
+        </ul>
+      </nav>
+    </details>
+  </aside>
+  <main id="main" class="doc">
+    <h1>The Execution Model</h1>
+    <p class="lede">Planning decides <em>what</em> to run. Execution runs it. A tree of plan nodes becomes a tree of executors, and rows are <em>pulled</em> up through that tree one at a time. This page explains the model, then looks closely at three executors: the sequential scan, the block nested loop join and the sort.</p>
+
+    <h2 id="where">Where execution sits</h2>
+    <div class="code"><pre>physical plan ─▶ <strong>ExecutionEngine::execute</strong> ─▶ rows
+ (plan nodes)      buildExecutor, init, next, next ...</pre></div>
+    <p>Execution is the last stage of <code>Database::run</code>. It receives the <a href="physical-planner.html">physical plan</a> that the planner built, plus an <code>ExecutionContext</code> for this one statement, and it returns the rows of the result. For an <code>INSERT</code>, <code>UPDATE</code> or <code>DELETE</code> the result is a single row holding the number of rows affected, so the engine needs no special case for statements that change data.</p>
+    <p>The context is the environment every executor shares. It is created fresh for each statement.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>In the context</th><th>Used for</th></tr></thead>
+      <tbody>
+        <tr><td>Buffer pool</td><td>Reaching table pages, indirectly, through the access methods.</td></tr>
+        <tr><td>Catalog</td><td>Resolving tables.</td></tr>
+        <tr><td>Heap cache</td><td>One open <code>TableHeap</code> per table, shared by the executors of a statement and by concurrent statements.</td></tr>
+        <tr><td>Transaction</td><td>The locks and undo records of the statement's transaction, so executors can lock rows as they read them.</td></tr>
+        <tr><td>Temp directory</td><td>Where operators that must spill to disk, such as the sort, put their files.</td></tr>
+      </tbody>
+    </table></div>
+
+    <h2 id="plan-to-executors">From plan nodes to executors</h2>
+    <p>A plan node only <em>describes</em> a step: the expressions to evaluate, the table to read, the schema it produces. It is immutable and can be run more than once. An <strong>executor</strong> is the running version of that step. It holds a position, some buffers, and a pointer back to its plan node.</p>
+    <p><code>buildExecutor</code> turns one into the other. It walks the plan tree and builds the matching executor for each node, with the executors of the children handed to their parent. The executor tree therefore has exactly the same shape as the plan tree.</p>
+    <figure class="tree-figure stacked">
+    <div class="tree-row">
+      <div class="tree-col"><p class="tree-cap">Physical plan (what to do)</p><div class="tree"></div></div>
+      <div class="tree-arrow" aria-hidden="true">buildExecutor</div>
+      <div class="tree-col"><p class="tree-cap">Executor tree (doing it)</p><div class="tree"></div></div>
+    </div>
+    <script type="application/json" class="tree-data">[{"k": "ProjectPlanNode", "d": "name", "g": "a", "c": [{"k": "NestedLoopJoinPlanNode", "d": "users.id = orders.user_id", "g": "a", "c": [{"k": "ProjectPlanNode", "d": "id, name", "g": "a", "c": [{"k": "SeqScanPlanNode", "d": ["users", "WHERE active"], "g": "a"}]}, {"k": "ProjectPlanNode", "d": "user_id", "g": "a", "c": [{"k": "SeqScanPlanNode", "d": ["orders", "WHERE total > 10"], "g": "a"}]}]}]}, {"k": "ProjectExecutor", "d": "name", "g": "b", "c": [{"k": "NestedLoopJoinExecutor", "d": "users.id = orders.user_id", "g": "b", "c": [{"k": "ProjectExecutor", "d": "id, name", "g": "b", "c": [{"k": "SeqScanExecutor", "d": ["users", "WHERE active"], "g": "b"}]}, {"k": "ProjectExecutor", "d": "user_id", "g": "b", "c": [{"k": "SeqScanExecutor", "d": ["orders", "WHERE total > 10"], "g": "b"}]}]}]}]</script>
+    <noscript><div class="code"><pre>ProjectPlanNode [name]
+  NestedLoopJoinPlanNode [users.id = orders.user_id]
+    ProjectPlanNode [id, name]
+      SeqScanPlanNode [users WHERE active]
+    ProjectPlanNode [user_id]
+      SeqScanPlanNode [orders WHERE total &gt; 10]
+
+=&gt; the same tree, built from ProjectExecutor, NestedLoopJoinExecutor, SeqScanExecutor</pre></div></noscript>
+    <figcaption><span class="tree-legend a"></span>plan nodes are immutable descriptions: schemas, expressions, the table to read. <span class="tree-legend b"></span>executors are the running cursors: each owns its child executors, a position and some buffers. They point back into the plan nodes. The two trees have exactly the same shape.</figcaption>
+    </figure>
+    <p>Each plan node type has exactly one executor type, so adding an operator to DabbaDB means writing a plan node, an executor, and one more case in the factory.</p>
+
+    <h2 id="volcano">The Volcano iterator model</h2>
+    <p>Every executor implements the same tiny interface, and that is the whole model:</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Call</th><th>Meaning</th></tr></thead>
+      <tbody>
+        <tr><td><code>init()</code></td><td>Prepare, and call <code>init()</code> on the children. May be called again to <em>rewind</em>: the executor must start over from its first tuple.</td></tr>
+        <tr><td><code>next(&amp;tuple)</code></td><td>Produce the next tuple into <code>tuple</code> and return <code>ok(true)</code>, or return <code>ok(false)</code> when there are no more, or return an error.</td></tr>
+        <tr><td><code>outputSchema()</code></td><td>The shape of the tuples it produces, taken from its plan node.</td></tr>
+      </tbody>
+    </table></div>
+    <p>The three outcomes of <code>next()</code> (error, exhausted, produced) are kept apart on purpose, so a failed disk read in the middle of a scan can never be mistaken for "no more rows". Nothing in the engine throws; errors come back as values. A few rules complete the contract:</p>
+    <ul>
+      <li>Calling <code>next()</code> before <code>init()</code> is an error.</li>
+      <li>Once <code>next()</code> has returned false it keeps returning false.</li>
+      <li>After an error the executor must not be used again.</li>
+      <li>The tuple passed in is only meaningful when <code>next()</code> returned true. Callers reuse one tuple object for the whole loop to avoid reallocating its buffers.</li>
+    </ul>
+    <p>Rows are <strong>pulled from the top</strong>. Whoever wants the result calls <code>next()</code> on the root, the root calls <code>next()</code> on its child when it needs input, and so on down to the leaves. That whole drain loop is short enough to quote from <code>ExecutionEngine</code>:</p>
+    <div class="code"><pre>auto executor = buildExecutor(context, plan);   // plan tree -&gt; executor tree
+executor-&gt;init();                               // recursive, once
+
+Tuple tuple;
+for (;;) {
+    auto has_tuple = executor-&gt;next(&amp;tuple);
+    if (has_tuple.isErr())  return error;       // failure is never "no rows"
+    if (!has_tuple.value()) break;              // exhausted
+    rows.push_back(tuple.row);
+}</pre></div>
+    <p>A tuple is a <code>Row</code> plus the <code>RID</code> of the record it came from. Operators that compute new rows (a project, a join) have no storage identity and clear the RID. Operators that merely pass rows on keep it, which is what lets a <code>DELETE</code> or <code>UPDATE</code> sit above a scan and still know which record each row was.</p>
+    <p>The figure below runs a small query this way. Step through it and watch which executor is working and what moves along each edge.</p>
+    <figure class="stepper-figure">
+    <script type="application/json" class="stepper-data">{"kind": "tree", "tree": {"k": "ExecutionEngine", "d": "drain loop: next() until false", "c": [{"k": "ProjectExecutor", "d": "name", "c": [{"k": "SeqScanExecutor", "d": ["users", "WHERE balance > 150"], "id": "s"}], "id": "p"}], "id": "e"}, "outLabel": "Result so far:", "steps": [{"hl": {"e": "b", "p": "b", "s": "b"}, "t": {}, "out": []}, {"hl": {"e": "b", "p": "b"}, "t": {}, "out": []}, {"hl": {"p": "b", "s": "d"}, "t": {"s": "{2, bob, 250.0}"}, "out": []}, {"hl": {"e": "d", "p": "d"}, "t": {"p": "{bob}"}, "out": ["bob"]}, {"hl": {"p": "b", "s": "d"}, "t": {"s": "{4, dave, 400.0}"}, "out": []}, {"hl": {"e": "d", "p": "d"}, "t": {"p": "{dave}"}, "out": ["dave"]}, {"hl": {"e": "c", "p": "c", "s": "c"}, "t": {}, "out": []}]}</script>
+    <div class="stepper-stage" role="group" aria-label="Pulling rows through Project and SeqScan"></div>
+    <ol class="stepper-steps">
+      <li><strong>init()</strong> runs once, from the top, and each executor calls <code>init()</code> on its child. Nothing is read yet. The scan opens the table and gets the id of its first page.</li>
+      <li>The drain loop calls <code>next()</code> on the root. The project cannot produce anything by itself, so it calls <code>next()</code> on its child.</li>
+      <li>The scan has nothing buffered, so it asks the heap for the first page. The heap tests <code>balance &gt; 150</code> on every row of it and hands back the matches, <code>bob</code> and <code>dave</code>. The scan returns the first one.</li>
+      <li>The project evaluates <code>name</code> on the tuple it received and returns <code>{bob}</code>. The drain loop stores it and calls <code>next()</code> again.</li>
+      <li>Second call. This time the scan has <code>dave</code> in its buffer, so it returns at once without touching storage.</li>
+      <li>The project turns it into <code>{dave}</code> and passes it up.</li>
+      <li>Third call. The buffer is empty and the table has no more pages, so the scan answers <code>ok(false)</code>. The project passes that up unchanged and the drain loop stops. Two rows came out, and only ever one tuple was in flight.</li>
+    </ol>
+    <figcaption><span class="tree-legend b"></span>executor being asked. <span class="tree-legend d"></span>executor handing a tuple up. <span class="tree-legend c"></span>executor reporting that it is exhausted. The red labels are the tuples travelling up the edges. Table: <code>users</code> = {1 alice 100.0, 2 bob 250.0, 3 carol 90.0, 4 dave 400.0}.</figcaption>
+    </figure>
+    <h3>Pipelining</h3>
+    <p>Two things stand out in that trace. Only one tuple is ever in flight, so a query over a million rows needs memory for roughly one row at a time. And an executor like <code>FilterExecutor</code> never hands a "no match" marker upward. It simply loops, pulling from its child over the same tuple until one passes:</p>
+    <div class="code"><pre>for (;;) {
+    if (!child_-&gt;next(out)) return ok(false);        // child exhausted
+    if (predicate-&gt;evaluate(out-&gt;row) is true) return ok(true);
+    // no match: pull the next tuple over the same buffer
+}</pre></div>
+    <p>Executors that work like this are <strong>pipelined</strong>: they produce output while still consuming input, so the first result appears early and cheaply. Some operators cannot. A sort has to see every input tuple before it can say which one comes first. Such an operator is <strong>pipeline-breaking</strong>, and it is the subject of the last section of this page.</p>
+    <div class="aside"><p>The physical planner usually fuses a filter that sits directly on a table scan into the scan itself, so a separate <code>FilterExecutor</code> only appears above other operators, such as a join. The scan section below shows what the fused predicate does.</p></div>
+
+    <h2 id="leaves">Leaf executors and the access methods</h2>
+    <p>Most executors never touch storage. They take tuples from their children and produce tuples. Only the <strong>leaves</strong> of the tree, the executors that have no child executor, need data from outside. In DabbaDB those are the scan, and the statements that write directly, such as an <code>INSERT</code> of literal rows.</p>
+    <p>A leaf does not read pages itself. It asks the <a href="access-methods.html"><strong>access method</strong></a>, the component that knows how a table is stored, to hand over tuples:</p>
+    <div class="exec-stack">
+      <div class="exec-layer"><strong>Executors</strong><span>Project, Join, Sort ... transform tuples pulled from below.</span></div>
+      <div class="exec-layer hot"><strong>Leaf executors</strong><span><code>SeqScanExecutor</code> asks for a page of matching rows and passes tuples up.</span></div>
+      <div class="exec-layer"><strong>Access method</strong><span><code>TableHeap</code> gives out the rows of a table, with each row's <code>RID</code>.</span></div>
+      <div class="exec-layer"><strong>Storage</strong><span>Pages in the buffer pool, backed by files on disk.</span></div>
+    </div>
+    <p>That is all the executors need to know about the layer below. How a table is laid out in pages, and how those pages are cached and written, belongs to the <a href="access-methods.html">access method</a>, <a href="buffer-pool-manager.html">buffer pool</a> and <a href="disk-manager.html">disk manager</a> layers. From an executor's point of view, the access method is the source of the tuples.</p>
+
+    <h2 id="seq-scan">Sequential scan executor</h2>
+    <p>The sequential scan reads every row of one table, in the order the table's pages are chained, and returns the rows that satisfy an optional predicate. It is the leaf of almost every query.</p>
+    <p>It works one <em>page</em> at a time. The state it keeps is small:</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Member</th><th>Holds</th></tr></thead>
+      <tbody>
+        <tr><td><code>heap_</code></td><td>The table's <code>TableHeap</code>, owned by the execution context.</td></tr>
+        <tr><td><code>next_page_</code></td><td>The id of the next page to read, or an invalid id once the chain has ended.</td></tr>
+        <tr><td><code>buffer_</code>, <code>buffer_pos_</code></td><td>The matching rows of the current page, and how many have been handed out.</td></tr>
+        <tr><td><code>spec_</code></td><td>The scan specification: the predicate, whether it is cheap enough to run under the page latch, and the row lock mode.</td></tr>
+      </tbody>
+    </table></div>
+    <h3>init()</h3>
+    <p>The executor asks the context for the table's heap, checks that the schema stored with the table agrees with the one the plan was built from (a mismatch means the catalog and the table have drifted, so every column index would be suspect), and builds the scan specification from the plan. Then it calls <code>beginScan</code> on the heap, which takes the table-level lock and returns the first page's id. Calling <code>init()</code> again drops the buffer and starts over.</p>
+    <h3>next()</h3>
+    <p>While the buffer is empty, the executor asks the heap for the page <code>next_page_</code> names. The heap returns that page's matching rows, in slot order, together with the id of the following page. The executor keeps the rows in <code>buffer_</code> and then serves them one per call. When the buffer is empty and there is no next page, the scan returns false.</p>
+    <p>The predicate is evaluated <em>inside</em> the heap, while the page is held, and under a transaction the heap locks only the rows that match for the rest of the transaction: shared for a read, exclusive when an <code>UPDATE</code> or <code>DELETE</code> will write them. Rows that do not match are not locked long term. (The <a href="physical-planner.html#scan">physical planner page</a> explains why the planner chooses the mode, and the <a href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/transactions.md">transactions guide</a> covers the locking itself.) The scan still reads every page, so this saves locks, not I/O.</p>
+    <figure class="stepper-figure">
+    <script type="application/json" class="stepper-data">{"kind": "scene", "w": 780, "h": 400, "label": "A sequential scan reading three pages one at a time", "outLabel": "Tuples returned:", "items": [{"id": "heap", "type": "text", "x": 30, "y": 24, "text": "TableHeap (the access method): a chain of pages, each holding rows", "size": 19}, {"id": "note", "type": "text", "x": 750, "y": 24, "text": "", "size": 15, "anchor": "end"}, {"id": "p1", "type": "box", "x": 30, "y": 40, "w": 200, "h": 124, "k": "Page 1", "kf": 18, "g": "none", "top": true}, {"id": "s1", "type": "box", "x": 42, "y": 76, "w": 176, "h": 36, "d": "1  alice   100.0"}, {"id": "s2", "type": "box", "x": 42, "y": 116, "w": 176, "h": 36, "d": "2  bob     250.0"}, {"id": "p2", "type": "box", "x": 290, "y": 40, "w": 200, "h": 124, "k": "Page 2", "kf": 18, "g": "none", "top": true}, {"id": "s3", "type": "box", "x": 302, "y": 76, "w": 176, "h": 36, "d": "3  carol    90.0"}, {"id": "s4", "type": "box", "x": 302, "y": 116, "w": 176, "h": 36, "d": "4  dave    400.0"}, {"id": "p3", "type": "box", "x": 550, "y": 40, "w": 200, "h": 124, "k": "Page 3", "kf": 18, "g": "none", "top": true}, {"id": "s5", "type": "box", "x": 562, "y": 76, "w": 176, "h": 36, "d": "5  erin    180.0"}, {"id": "s6", "type": "box", "x": 562, "y": 116, "w": 176, "h": 36, "d": "6  finn     60.0"}, {"id": "a12", "type": "arrow", "x1": 230, "y1": 102, "x2": 290, "y2": 102}, {"id": "a23", "type": "arrow", "x1": 490, "y1": 102, "x2": 550, "y2": 102}, {"id": "nl", "type": "text", "x": 260, "y": 92, "text": "next", "size": 15, "anchor": "middle"}, {"id": "nl2", "type": "text", "x": 520, "y": 92, "text": "next", "size": 15, "anchor": "middle"}, {"id": "ex", "type": "box", "x": 30, "y": 250, "w": 330, "h": 96, "k": "SeqScanExecutor", "kf": 20, "g": "b", "d": ["next_page_ = (not opened)", "buffer_      = []"]}, {"id": "ret", "type": "box", "x": 420, "y": 250, "w": 330, "h": 96, "k": "returned to the parent", "kf": 20, "g": "none", "d": ["(nothing yet)"]}, {"id": "sc1", "type": "arrow", "x1": 110, "y1": 250, "x2": 110, "y2": 168, "color": "stamp", "label": "scanPage(P1)", "lx": 118, "ly": 215, "anchor": "start", "hide": true}, {"id": "sc2", "type": "arrow", "x1": 250, "y1": 250, "x2": 370, "y2": 168, "color": "stamp", "label": "scanPage(P2)", "lx": 352, "ly": 222, "anchor": "start", "hide": true}, {"id": "sc3", "type": "arrow", "x1": 340, "y1": 250, "x2": 640, "y2": 168, "color": "stamp", "label": "scanPage(P3)", "lx": 540, "ly": 215, "anchor": "start", "hide": true}, {"id": "pred", "type": "text", "x": 30, "y": 380, "text": "predicate pushed into the scan:  balance > 150", "size": 19, "color": "stamp"}], "steps": [{"set": {"ex": {"g": "b", "d": ["next_page_ = P1   (from beginScan)", "buffer_      = []"]}, "p1": {"g": "a"}}, "out": []}, {"set": {"sc1": {"hide": false}, "s1": {"g": "x"}, "s2": {"g": "d"}, "p1": {"g": "b"}, "ex": {"d": ["next_page_ = P2", "buffer_      = [bob]"]}, "ret": {"g": "d", "d": ["{2, bob, 250.0}"]}}, "out": ["{2, bob, 250.0}"]}, {"set": {"sc1": {"hide": true}, "sc2": {"hide": false}, "p1": {"g": "none"}, "p2": {"g": "b"}, "s3": {"g": "x"}, "s4": {"g": "d"}, "ex": {"d": ["next_page_ = P3", "buffer_      = [dave]"]}, "ret": {"d": ["{4, dave, 400.0}"]}}, "out": ["{4, dave, 400.0}"]}, {"set": {"sc2": {"hide": true}, "sc3": {"hide": false}, "p2": {"g": "none"}, "p3": {"g": "b"}, "s5": {"g": "d"}, "s6": {"g": "x"}, "ex": {"d": ["next_page_ = (end of chain)", "buffer_      = [erin]"]}, "ret": {"d": ["{5, erin, 180.0}"]}}, "out": ["{5, erin, 180.0}"]}, {"set": {"sc3": {"hide": true}, "p3": {"g": "none"}, "ex": {"g": "c", "d": ["next_page_ = (end of chain)", "buffer_      = []"]}, "ret": {"g": "c", "d": ["ok(false)"]}}, "out": []}]}</script>
+    <div class="stepper-stage" role="group" aria-label="Sequential scan over a three page table"></div>
+    <ol class="stepper-steps">
+      <li><strong>init().</strong> The executor gets the table's <code>TableHeap</code> from the execution context and calls <code>beginScan</code>, which takes the table lock and returns the id of the first page. It remembers it in <code>next_page_</code>. No row has been read yet.</li>
+      <li><strong>First next().</strong> The buffer is empty, so the executor calls <code>scanPage(P1)</code>. The heap reads the page, tests the predicate on each row, locks only the matching one, and returns it together with the id of the next page. <code>alice</code> fails (100 &lt; 150), <code>bob</code> passes. The executor returns bob.</li>
+      <li><strong>Second next().</strong> The buffer is empty again, so the executor asks for the page that <code>next_page_</code> names. <code>carol</code> is filtered out and <code>dave</code> is returned.</li>
+      <li><strong>Third next().</strong> The last page. <code>erin</code> passes and <code>finn</code> does not. The page said there is no page after it, so <code>next_page_</code> now holds the invalid-page sentinel.</li>
+      <li><strong>Fourth next().</strong> The buffer is empty and there is no next page, so the executor returns <code>ok(false)</code> without touching storage. From now on it keeps answering false. Every page of the table was read once; a row was locked only if it matched.</li>
+    </ol>
+    <figcaption><span class="tree-legend b"></span>page being read. <span class="tree-legend d"></span>row that passed the predicate. <span class="tree-legend x"></span>row that was filtered out. Real pages hold hundreds of rows; two per page keeps the picture readable. The scan holds one page of results at a time.</figcaption>
+    </figure>
+
+    <h2 id="join">Block nested loop join executor</h2>
+    <p>A join has two children, so it is the first executor that <em>pulls from two places</em>. Called <code>left</code> (the outer input) and <code>right</code> (the inner input), they are combined by a predicate such as <code>users.id = orders.user_id</code>. The joined tuple is the left row followed by the right row, and the predicate is evaluated on that combined row. With no predicate every pair matches, which is a cross join.</p>
+    <p>The simplest algorithm is the <strong>nested loop</strong>: for every left tuple, scan the whole right input. That reads the right side once <em>per left tuple</em>, which is expensive when the right side is a table on disk. The <strong>block</strong> variant used here cuts that cost:</p>
+    <ol>
+      <li>Load up to <code>blockSize</code> left tuples into memory (128 by default). This is the <em>block</em>.</li>
+      <li>Scan the right child once. For each right tuple, test it against every tuple in the block.</li>
+      <li>When the right child is exhausted, <em>rewind</em> it with <code>init()</code>, load the next block, and repeat.</li>
+    </ol>
+    <p>The right child is scanned <code>ceil(|left| / blockSize)</code> times instead of <code>|left|</code> times. The block is counted in tuples, not pages, because an executor sees tuples and never the buffer pool's pages. Rewinding is why every executor has to support <code>init()</code> more than once.</p>
+    <h3>State machine</h3>
+    <p>Because <code>next()</code> must return as soon as it has <em>one</em> joined tuple and carry on later, the executor keeps its place in a handful of members:</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Member</th><th>Meaning</th></tr></thead>
+      <tbody>
+        <tr><td><code>block_</code></td><td>The buffered left tuples.</td></tr>
+        <tr><td><code>block_active_</code></td><td>The block is loaded and the inner scan is under way.</td></tr>
+        <tr><td><code>right_tuple_</code>, <code>have_right_</code></td><td>The right tuple being matched, and whether there is one.</td></tr>
+        <tr><td><code>block_pos_</code></td><td>The next block entry to pair with that right tuple.</td></tr>
+        <tr><td><code>left_done_</code></td><td>The left child has run dry, so no further block can be loaded.</td></tr>
+        <tr><td><code>right_fresh_</code></td><td>The right child was just initialised, so the first block needs no rewind.</td></tr>
+      </tbody>
+    </table></div>
+    <p>A few consequences are worth knowing:</p>
+    <ul>
+      <li><strong>Output order.</strong> For each right tuple, every matching tuple of the block is returned. Within a block the output therefore follows the right input, and it is only grouped by left tuple when the block holds the whole left side. Callers must not rely on it.</li>
+      <li><strong>Empty left side.</strong> If the first block is empty the right child is never scanned.</li>
+      <li><strong>Joined tuples have no RID.</strong> They are not stored anywhere, so an <code>UPDATE</code> or <code>DELETE</code> cannot sit above a join.</li>
+      <li><strong>Errors.</strong> An error while evaluating the predicate propagates, and a predicate that does not yield a boolean is a type error.</li>
+    </ul>
+    <p>Step through a join of three users and four orders. The block is two tuples here, so the effect of blocks is visible with so little data.</p>
+    <figure class="stepper-figure">
+    <script type="application/json" class="stepper-data">{"kind": "scene", "w": 600, "h": 380, "label": "A block nested loop join of users and orders", "outLabel": "Joined tuples returned:", "items": [{"id": "lt", "type": "text", "x": 20, "y": 28, "text": "left (outer): users", "size": 21}, {"id": "rt", "type": "text", "x": 360, "y": 28, "text": "right (inner): orders", "size": 21}, {"id": "blk1", "type": "box", "x": 12, "y": 62, "w": 206, "h": 122, "dash": true, "hide": true}, {"id": "blk2", "type": "box", "x": 12, "y": 174, "w": 206, "h": 58, "dash": true, "hide": true}, {"id": "blkl", "type": "text", "x": 232, "y": 84, "text": "", "size": 18, "color": "stamp"}, {"id": "L1", "type": "box", "x": 20, "y": 70, "w": 190, "h": 42, "d": "1  alice"}, {"id": "L2", "type": "box", "x": 20, "y": 126, "w": 190, "h": 42, "d": "2  bob"}, {"id": "L3", "type": "box", "x": 20, "y": 182, "w": 190, "h": 42, "d": "3  carol"}, {"id": "R1", "type": "box", "x": 360, "y": 70, "w": 220, "h": 42, "d": "order 10   user_id = 1"}, {"id": "R2", "type": "box", "x": 360, "y": 126, "w": 220, "h": 42, "d": "order 11   user_id = 2"}, {"id": "R3", "type": "box", "x": 360, "y": 182, "w": 220, "h": 42, "d": "order 12   user_id = 1"}, {"id": "R4", "type": "box", "x": 360, "y": 238, "w": 220, "h": 42, "d": "order 13   user_id = 3"}, {"id": "m", "type": "arrow", "x1": 210, "y1": 0, "x2": 360, "y2": 0, "color": "stamp", "label": "match", "hide": true}, {"id": "st1", "type": "text", "x": 20, "y": 330, "text": "block_ = []", "size": 20, "mono": false}, {"id": "st2", "type": "text", "x": 20, "y": 360, "text": "inner scans started: 0", "size": 20}], "steps": [{"set": {"st1": {"text": "block_ = []   (block size 2 for this picture)"}}, "out": []}, {"set": {"L1": {"g": "a"}, "L2": {"g": "a"}, "L3": {"g": "none"}, "R1": {"g": "none"}, "R2": {"g": "none"}, "R3": {"g": "none"}, "R4": {"g": "none"}, "blk1": {"hide": false}, "blkl": {"text": "← block_"}, "st1": {"text": "block_ = [alice, bob]"}, "st2": {"text": "inner scans started: 1"}}, "out": []}, {"set": {"L1": {"g": "d"}, "L2": {"g": "a"}, "L3": {"g": "none"}, "R1": {"g": "b"}, "R2": {"g": "none"}, "R3": {"g": "none"}, "R4": {"g": "none"}, "m": {"hide": false, "y1": 91.0, "y2": 91.0, "label": "user 1 = 1"}, "st1": {"text": "block_ = [alice, bob]   right tuple: order 10"}}, "out": ["(alice, 10)"]}, {"set": {"L1": {"g": "a"}, "L2": {"g": "d"}, "L3": {"g": "none"}, "R1": {"g": "x"}, "R2": {"g": "b"}, "R3": {"g": "none"}, "R4": {"g": "none"}, "m": {"hide": false, "y1": 147.0, "y2": 147.0, "label": "user 2 = 2"}, "st1": {"text": "block_ = [alice, bob]   right tuple: order 11"}}, "out": ["(bob, 11)"]}, {"set": {"L1": {"g": "d"}, "L2": {"g": "a"}, "L3": {"g": "none"}, "R1": {"g": "x"}, "R2": {"g": "x"}, "R3": {"g": "b"}, "R4": {"g": "none"}, "m": {"hide": false, "y1": 91.0, "y2": 203.0, "label": "user 1 = 1"}, "st1": {"text": "block_ = [alice, bob]   right tuple: order 12"}}, "out": ["(alice, 12)"]}, {"set": {"L1": {"g": "a"}, "L2": {"g": "a"}, "L3": {"g": "none"}, "R1": {"g": "x"}, "R2": {"g": "x"}, "R3": {"g": "x"}, "R4": {"g": "b"}, "m": {"hide": true}, "st1": {"text": "block_ = [alice, bob]   right tuple: order 13"}}, "out": []}, {"set": {"L1": {"g": "none"}, "L2": {"g": "none"}, "L3": {"g": "a"}, "R1": {"g": "none"}, "R2": {"g": "none"}, "R3": {"g": "none"}, "R4": {"g": "none"}, "blk1": {"hide": true}, "blk2": {"hide": false}, "blkl": {"text": "← next block"}, "st1": {"text": "block_ = [carol]   left_done_ = true"}, "st2": {"text": "inner scans started: 2"}}, "out": []}, {"set": {"L1": {"g": "none"}, "L2": {"g": "none"}, "L3": {"g": "d"}, "R1": {"g": "x"}, "R2": {"g": "x"}, "R3": {"g": "x"}, "R4": {"g": "b"}, "m": {"hide": false, "y1": 203.0, "y2": 259.0, "label": "user 3 = 3"}, "st1": {"text": "block_ = [carol]   right tuple: order 13"}}, "out": ["(carol, 13)"]}, {"set": {"L1": {"g": "none"}, "L2": {"g": "none"}, "L3": {"g": "a"}, "R1": {"g": "x"}, "R2": {"g": "x"}, "R3": {"g": "x"}, "R4": {"g": "x"}, "m": {"hide": true}, "blk2": {"hide": true}, "st1": {"text": "block_ = [carol]   left_done_ = true"}}, "out": []}]}</script>
+    <div class="stepper-stage" role="group" aria-label="Block nested loop join, step by step"></div>
+    <ol class="stepper-steps">
+      <li><strong>init().</strong> The join initialises both children and notes that the right child is fresh, so it needs no rewind before its first scan. Nothing has been read.</li>
+      <li><strong>First next().</strong> No block is loaded, so <code>loadBlock()</code> pulls two tuples from the left child (the block size here; the default is 128) and keeps them in memory. The left child is not asked for more. The inner scan starts.</li>
+      <li>The join pulls one tuple from the right child, order 10, and tests it against the block from the start. <code>alice</code> (id 1) matches its <code>user_id</code> 1. The joined tuple is built by gluing the two rows together, and <code>next()</code> returns it straight away. <code>bob</code> has not been tried against order 10 yet.</li>
+      <li>The next call resumes where it stopped. <code>bob</code> fails against order 10 (2 &ne; 1). That right tuple has now met the whole block, so the join pulls order 11. <code>alice</code> fails against it, <code>bob</code> matches, and <code>(bob, 11)</code> is returned.</li>
+      <li>Order 12 belongs to user 1, so <code>alice</code> matches again. Notice the output order: <code>(alice, 10)</code>, <code>(bob, 11)</code>, <code>(alice, 12)</code>. Within a block the output follows the right tuples, so it is not grouped by left tuple.</li>
+      <li>Still inside the same <code>next()</code> call: neither alice nor bob matches order 13 (user 3). The join pulls from the right child again and it is exhausted. The inner scan for this block is over, and the block is thrown away.</li>
+      <li>Next block. <code>loadBlock()</code> pulls <code>carol</code> and then finds the left child dry, so it remembers <code>left_done_</code>. Because the right child was already used, the join calls <code>init()</code> on it to <strong>rewind</strong> it. A second scan of the inner side begins.</li>
+      <li>Orders 10, 11 and 12 do not belong to carol, so the join silently moves past them. Order 13 does, and <code>(carol, 13)</code> is returned.</li>
+      <li><strong>Last next().</strong> The right child is exhausted, the block is finished, and the left child had no more tuples, so the join returns <code>ok(false)</code>. Four joined tuples came out. The inner table was scanned twice (ceil(3 / 2)), where a one-tuple-at-a-time nested loop would have scanned it three times.</li>
+    </ol>
+    <figcaption><span class="tree-legend a"></span>tuple in the current block. <span class="tree-legend b"></span>right tuple being matched. <span class="tree-legend d"></span>left tuple that matched. <span class="tree-legend x"></span>right tuple already matched against the whole block. Query: <code>SELECT ... FROM users JOIN orders ON users.id = orders.user_id</code>. The block holds 2 tuples here so that it fits on screen.</figcaption>
+    </figure>
+
+    <h2 id="sort">Sort: a pipeline-breaking executor</h2>
+    <p>Everything so far works tuple by tuple. A sort cannot. The first tuple of the sorted output is the smallest of the <em>whole</em> input, and the smallest might be the very last row the child produces. So the sort has to consume its entire child before it can return anything. That makes it <strong>pipeline-breaking</strong>: below it the pipeline fills up, above it the pipeline starts again.</p>
+    <div class="aside"><p>DabbaDB's SQL does not support <code>ORDER BY</code> yet, so the sort is not reachable from a query on its own. It appears under <code>GROUP BY</code>: the group-by needs its input ordered by the keys, so its plan node wraps its child in a sort. The plan for <code>SELECT dept, COUNT(*) FROM emp GROUP BY dept</code> is <code>GroupBy &rarr; Sort &rarr; SeqScan</code>.</p></div>
+    <h3>External merge sort</h3>
+    <p>The input may be bigger than memory, so the sort spills to disk. It works in three phases, all inside the <em>first</em> call to <code>next()</code>. <code>init()</code> only rewinds the child.</p>
+    <ol>
+      <li><strong>Run generation.</strong> Pull up to <code>runSize</code> tuples from the child (1024 by default), sort them in memory, and write them to a temporary file as one <em>sorted run</em>. Repeat until the child is exhausted.</li>
+      <li><strong>Merge.</strong> Merge the runs, <code>mergeFanIn</code> of them at a time (8 by default), using a min-heap that holds the first tuple of each run. The smallest is written to the output, and the next tuple of that run takes its place. This repeats in rounds until a single run is left. Input runs are deleted as soon as they are merged, so disk use stays at about one copy of the data.</li>
+      <li><strong>Serve.</strong> The last run is the sorted output. It is read back a batch at a time, so later calls to <code>next()</code> are cheap.</li>
+    </ol>
+    <figure class="tree-figure stacked">
+    <div class="tree-row">
+      <div class="tree-col"><p class="tree-cap">9 tuples, run size 3</p><div class="tree"></div></div>
+    </div>
+    <script type="application/json" class="tree-data">[{"k": "Merge", "d": ["K-way merge", "1 2 3 4 5 6 7 8 9"], "g": "d", "c": [{"k": "Sorted run", "d": "2 5 9", "g": "b", "c": [{"k": "Unsorted chunk", "d": "5 2 9", "g": "a"}]}, {"k": "Sorted run", "d": "1 3 7", "g": "b", "c": [{"k": "Unsorted chunk", "d": "1 7 3", "g": "a"}]}, {"k": "Sorted run", "d": "4 6 8", "g": "b", "c": [{"k": "Unsorted chunk", "d": "8 4 6", "g": "a"}]}]}]</script>
+    <noscript><div class="code"><pre>5 2 9 | 1 7 3 | 8 4 6   (chunks of 3)
+=&gt; 2 5 9 | 1 3 7 | 4 6 8   (sorted runs on disk)
+=&gt; 1 2 3 4 5 6 7 8 9      (k-way merge)</pre></div></noscript>
+    <figcaption><span class="tree-legend a"></span>the child's tuples arrive in chunks of <code>runSize</code>. <span class="tree-legend b"></span>each chunk is sorted in memory and written to a temp file as a run. <span class="tree-legend d"></span>the runs are merged, <code>mergeFanIn</code> at a time, with a min-heap over the first tuple of each run. If there are more runs than the fan-in, merging repeats in rounds until one run is left.</figcaption>
+    </figure>
+    <p>The sort is <strong>stable</strong>: tuples with equal keys keep the order they arrived in, because the in-memory sort is stable and ties in the merge go to the earlier run. The sort keys are evaluated once per tuple, when it is loaded, rather than once per comparison. The output tuples keep the RIDs of the child's tuples.</p>
+    <p>Temp files are owned by objects that delete them when destroyed, so they disappear when the output is read to its end, when <code>next()</code> fails, when the executor is rewound, and when a parent stops pulling early.</p>
+    <p>The next figure shows why this matters for the shape of execution. Compare it with the pipelined query earlier.</p>
+    <figure class="stepper-figure">
+    <script type="application/json" class="stepper-data">{"kind": "tree", "tree": {"k": "GroupByExecutor", "d": ["SELECT dept, COUNT(*)", "GROUP BY dept"], "c": [{"k": "SortExecutor", "d": "by dept", "c": [{"k": "SeqScanExecutor", "d": "emp  (9 rows)", "id": "c"}], "id": "s"}], "id": "g"}, "steps": [{"hl": {"g": "b", "s": "b", "c": "b"}, "t": {}}, {"hl": {"g": "b", "s": "b"}, "t": {}}, {"hl": {"s": "b", "c": "d"}, "t": {"c": "9 tuples, one by one"}}, {"hl": {"s": "c"}, "t": {}}, {"hl": {"g": "d", "s": "d"}, "t": {"s": "{dept 1, ...}"}}, {"hl": {"g": "b", "s": "d"}, "t": {"s": "{dept 1, ...}"}}]}</script>
+    <div class="stepper-stage" role="group" aria-label="Why the sort breaks the pipeline"></div>
+    <ol class="stepper-steps">
+      <li><strong>init().</strong> Runs down the tree as before. The sort does <em>not</em> sort anything here: it only rewinds its child and resets its state.</li>
+      <li>The first <code>next()</code> reaches the sort. It has no output ready and it cannot produce even one correct tuple without having seen all of them, because the smallest key could be in the last row.</li>
+      <li><strong>Run generation.</strong> The sort pulls from the scan until the child is exhausted. Every <code>runSize</code> tuples (1024 by default) it sorts what it holds in memory and writes it to a temp file as a sorted run. The scan is pipelined as always; the sort is the one that keeps asking.</li>
+      <li><strong>Merge.</strong> The runs are merged with a min-heap, up to <code>mergeFanIn</code> (8) at a time, into one sorted file. With a small table there is only one run and nothing to merge. Input runs are deleted as soon as they are merged.</li>
+      <li>Only now does the sort return its first tuple, which is the smallest. The group-by notes the key and starts counting. All of the work above happened inside this single <code>next()</code> call.</li>
+      <li>Every later <code>next()</code> is cheap: the sort reads the next tuple from its sorted output (a batch at a time from the file) and the scan below is no longer involved. When the key changes, the group-by emits a finished group.</li>
+    </ol>
+    <figcaption><span class="tree-legend b"></span>executor being asked. <span class="tree-legend d"></span>executor producing or handing up tuples. <span class="tree-legend c"></span>work done inside the sort before it can answer. Compare with the Project and SeqScan figure earlier: there the first row appeared after one scan step. SQL has no <code>ORDER BY</code> yet, so a sort appears when a <code>GROUP BY</code> needs its input ordered by the keys.</figcaption>
+    </figure>
+
+    <h2 id="catalogue">The other executors at a glance</h2>
+    <p>Every other executor follows the same <code>init()</code> and <code>next()</code> pattern. Each will get its own page here in time.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Executor</th><th>Does</th><th>Pipeline</th></tr></thead>
+      <tbody>
+        <tr><td><code>SeqScanExecutor</code></td><td>Reads a table page by page, applying an optional predicate.</td><td>pipelined</td></tr>
+        <tr><td><code>FilterExecutor</code></td><td>Passes through the child tuples whose predicate is true.</td><td>pipelined</td></tr>
+        <tr><td><code>ProjectExecutor</code></td><td>Evaluates one expression per output column.</td><td>pipelined</td></tr>
+        <tr><td><code>NestedLoopJoinExecutor</code></td><td>Block nested loop inner join, or a cross join.</td><td>pipelined, buffers one block of left tuples</td></tr>
+        <tr><td><code>SortExecutor</code></td><td>External merge sort.</td><td><strong>pipeline-breaking</strong></td></tr>
+        <tr><td><code>GroupByExecutor</code></td><td>Counts, sums and so on per group, over input sorted on the group keys.</td><td>streams over its sorted input, but sits on a sort</td></tr>
+        <tr><td><code>InsertExecutor</code></td><td>Inserts literal rows, or the rows of its child. Returns one affected-rows tuple.</td><td>reads its child completely in <code>init()</code></td></tr>
+        <tr><td><code>UpdateExecutor</code>, <code>DeleteExecutor</code></td><td>Rewrites or removes every row its child produces. Return one affected-rows tuple.</td><td>reads the child completely in <code>init()</code>, before any write</td></tr>
+        <tr><td><code>CreateTableExecutor</code></td><td>Registers a new table in the catalog.</td><td>no child</td></tr>
+      </tbody>
+    </table></div>
+    <p>The statements that change data buffer their input for a reason: an <code>UPDATE</code> that rewrote rows while a scan below it was still running could meet its own output again and never stop (the "Halloween problem"). Finishing the read phase before the write phase begins rules that out.</p>
+
+    <h2 id="errors">Errors and cleanup</h2>
+    <p>The first error stops the statement. It travels up through every <code>next()</code> as a value, <code>ExecutionEngine</code> returns it, and <code>Database::execute</code> rolls the transaction back and reports the error to the client at the <code>execute</code> stage (see <a href="server-and-client.html">server and client</a>). Executors hold raw pointers into their plan nodes and the context, so both outlive the executor tree. Everything an executor owns, from buffers to temp files, is released by its destructor, whether the tree was drained or abandoned.</p>
+    <script src="../assets/rough.js"></script>
+    <script src="../assets/tree.js"></script>
+    <script src="../assets/stepper.js"></script>
+
+  </main>
+  <aside class="docs-toc" aria-label="In this page">
+    <p class="toc-title">In this page</p>
+    <ul><li><a href="#where">Where execution sits</a></li><li><a href="#plan-to-executors">From plan nodes to executors</a></li><li><a href="#volcano">The Volcano iterator model</a></li><li><a href="#leaves">Leaf executors and the access methods</a></li><li><a href="#seq-scan">Sequential scan executor</a></li><li><a href="#join">Block nested loop join executor</a></li><li><a href="#sort">Sort: a pipeline-breaking executor</a></li><li><a href="#catalogue">The other executors at a glance</a></li><li><a href="#errors">Errors and cleanup</a></li></ul>
+  </aside>
+</div>
+<footer class="site-footer">
+  <div class="wrap wide"><p>DabbaDB is a learning project and is not production-ready.</p></div>
+</footer>
+<script src="../assets/site.js"></script>
+</body>
+</html>

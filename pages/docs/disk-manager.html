@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Disk Manager | DabbaDB docs</title>
+<meta name="description" content="How DabbaDB reads and writes pages: the disk manager, the page directory and the layout of the data directory.">
+<link rel="icon" type="image/png" href="../assets/favicon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Caveat:wght@600;700&family=JetBrains+Mono:wght@400;600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body class="docs-page">
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap wide">
+    <a class="brand" href="../index.html"><img src="../assets/dabbadb_icon_logo.png" alt="" width="44" height="44">DabbaDB</a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="index.html" aria-current="page">Docs</a>
+      <a href="https://github.com/ashwinhprasad/DabbaDB">GitHub</a>
+    </nav>
+  </div>
+</header>
+<div class="wrap wide docs-layout">
+  <aside class="docs-side">
+    <details class="docs-menu" id="docs-menu" open>
+      <summary>Menu</summary>
+      <nav class="docs-nav" aria-label="Documentation">
+        <ul><li><a href="../index.html">Home</a></li></ul>
+        <h2>Getting started</h2>
+        <ul><li><a href="index.html">Overview</a></li><li><a href="quickstart.html">Quickstart</a></li></ul>
+        <h2>Frontend</h2>
+        <ul>
+          <li><a href="server-and-client.html">Server and client</a></li>
+          <li><a href="parser.html">DabbaDB Parser</a></li>
+          <li><a href="binder.html">DabbaDB Binder</a></li>
+        </ul>
+        <h2>Planning</h2>
+        <ul>
+          <li><a href="logical-planner.html">Logical Planner</a></li>
+          <li><a href="logical-optimizer.html">Logical Optimiser</a></li>
+          <li><a href="physical-planner.html">Physical Planner</a></li>
+        </ul>
+        <h2>Query Execution</h2>
+        <ul>
+          <li><a href="execution-model.html">Execution Model</a></li>
+        </ul>
+        <h2>Storage</h2>
+        <ul>
+          <li><a href="access-methods.html">Access Methods</a></li>
+          <li><a href="buffer-pool-manager.html">Buffer Pool Manager</a></li>
+          <li><a href="disk-manager.html" aria-current="page">Disk Manager</a></li>
+        </ul>
+        <h2>Project</h2>
+        <ul>
+          <li><a href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/running-tests.md">Running tests</a></li>
+          <li><a href="https://github.com/ashwinhprasad/DabbaDB">Source code</a></li>
+        </ul>
+      </nav>
+    </details>
+  </aside>
+  <main id="main" class="doc">
+    <h1>Disk Manager</h1>
+    <p class="lede">The disk manager is the bottom of the stack and deliberately the simplest part of it. It moves exactly one 4096-byte page between memory and a file, and knows nothing about tables, caching or what a page means.</p>
+
+    <h2 id="role">What it does</h2>
+    <div class="exec-stack">
+      <div class="exec-layer"><strong>Buffer pool</strong><span>Works in logical page ids. <a href="buffer-pool-manager.html">Buffer Pool Manager</a>.</span></div>
+      <div class="exec-layer"><strong>Page directory</strong><span>Maps a logical page id to <code>(file, page number)</code>, and allocates new pages.</span></div>
+      <div class="exec-layer hot"><strong>Disk manager</strong><span>Reads or writes page number <em>n</em> of a named file. This page.</span></div>
+      <div class="exec-layer"><strong>Files</strong><span>Plain files, <code>.dbb</code>, in the data directory.</span></div>
+    </div>
+    <p>Its entire interface is a handful of calls:</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Call</th><th>Does</th></tr></thead>
+      <tbody>
+        <tr><td><code>readPage(path, page_id)</code></td><td>Reads the 4096 bytes at <code>page_id * 4096</code>. Fails with <code>InvalidPageNumber</code> if the file is not that long.</td></tr>
+        <tr><td><code>writePage(path, page_id, page)</code></td><td>Writes 4096 bytes at <code>page_id * 4096</code>, creating the file if needed and extending it if the offset is past its end. Flushes the stream afterwards.</td></tr>
+        <tr><td><code>closeFile(path)</code></td><td>Flushes and closes one file's handle.</td></tr>
+        <tr><td><code>flushAll()</code></td><td>Flushes every open file.</td></tr>
+      </tbody>
+    </table></div>
+    <p>The <code>path</code> and the page number are not chosen by the disk manager. It is told. A page's byte position in its file is always <code>page_number * 4096</code>, so a file is simply an array of pages.</p>
+    <h3>How it works</h3>
+    <ul>
+      <li>One open file stream is kept per path in a map, opened for reading and writing in binary mode. A file is created on first use, along with any missing parent directories.</li>
+      <li>One mutex guards the whole class, so calls are <strong>serialised</strong>: two threads never touch a file at the same time. The buffer pool calls the disk manager with its own latch released, so a slow read does not block cache hits.</li>
+      <li>Every error comes back as a value: a failed open, a seek that failed, a short read or a failed write each have their own error code, naming the file and the page.</li>
+      <li>There is no page cache here. Anything that makes reads fast is the buffer pool's job.</li>
+    </ul>
+
+    <h2 id="directory">From a logical page id to a file</h2>
+    <p>Everything above the disk manager names pages with a <strong>logical page id</strong>, a 32-bit number that is unique across the whole database and never changes. Something has to turn that into a file and a position. That is the <strong>page directory</strong>, implemented as <code>ArrayPageDirectory</code>. It keeps two files of its own:</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>File</th><th>Holds</th></tr></thead>
+      <tbody>
+        <tr><td><code>directory.dbb</code></td><td>A header page, then a flat array of 8-byte entries <code>{file_id, physical_page}</code>, one per logical page, 512 entries to a page. The entry for id <code>L</code> is at page <code>L / 512 + 1</code>, byte <code>(L mod 512) * 8</code>.</td></tr>
+        <tr><td><code>file_registry.dbb</code></td><td>A table of 64-byte records that map each <code>file_id</code> to a file name (up to 59 characters).</td></tr>
+      </tbody>
+    </table></div>
+    <p>A data file's path is the data directory, the registered name and <code>.dbb</code>, for example <code>dabbadb-data/table_users.dbb</code>. The directory's own files are read and written through the disk manager like any other. Following one read from the pool's miss to the bytes:</p>
+    <figure class="stepper-figure">
+    <script type="application/json" class="stepper-data">{"kind": "scene", "w": 780, "h": 470, "label": "Finding logical page 1037 on disk", "items": [{"id": "bpm", "type": "box", "x": 20, "y": 20, "w": 210, "h": 84, "k": "BufferPoolManager", "d": ["miss on page 1037", "needs a location"], "g": "a", "kf": 18}, {"id": "apd", "type": "box", "x": 280, "y": 20, "w": 230, "h": 84, "k": "PageDirectory", "d": ["resolve(1037)"], "g": "none", "kf": 18}, {"id": "dir", "type": "box", "x": 20, "y": 150, "w": 330, "h": 126, "k": "directory.dbb", "d": ["page 3 holds ids 1024..1535", "slot 12  {file 1, page 9}", "slot 13  {file ?, page ?}", "slot 14  {file 1, page 10}"], "g": "none", "kf": 18, "left": true}, {"id": "reg", "type": "box", "x": 400, "y": 150, "w": 360, "h": 126, "k": "file_registry.dbb", "d": ["file 1 = system", "file 2 = table_users", "file 3 = table_orders"], "g": "none", "kf": 18, "left": true}, {"id": "dm", "type": "box", "x": 20, "y": 320, "w": 260, "h": 84, "k": "DiskManager", "d": [""], "g": "none", "kf": 18}, {"id": "file", "type": "box", "x": 330, "y": 316, "w": 430, "h": 92, "k": "dabbadb-data/table_users.dbb", "d": [""], "g": "none", "kf": 18, "dash": true}, {"id": "pg0", "type": "box", "x": 346, "y": 358, "w": 50, "h": 36, "d": ["0"], "g": "none"}, {"id": "pg1", "type": "box", "x": 404, "y": 358, "w": 50, "h": 36, "d": ["1"], "g": "none"}, {"id": "pg2", "type": "box", "x": 462, "y": 358, "w": 50, "h": 36, "d": ["2"], "g": "none"}, {"id": "pg3", "type": "box", "x": 520, "y": 358, "w": 50, "h": 36, "d": ["3"], "g": "none"}, {"id": "pg4", "type": "box", "x": 578, "y": 358, "w": 50, "h": 36, "d": ["4"], "g": "none"}, {"id": "pg5", "type": "box", "x": 636, "y": 358, "w": 50, "h": 36, "d": ["5"], "g": "none"}, {"id": "pg6", "type": "box", "x": 694, "y": 358, "w": 50, "h": 36, "d": ["6"], "g": "none"}, {"id": "a1", "type": "arrow", "x1": 230, "y1": 62, "x2": 280, "y2": 62}, {"id": "a2", "type": "arrow", "x1": 395, "y1": 104, "x2": 235, "y2": 150, "color": "stamp", "hide": true}, {"id": "a3", "type": "arrow", "x1": 450, "y1": 104, "x2": 550, "y2": 150, "color": "stamp", "hide": true}, {"id": "a4", "type": "arrow", "x1": 150, "y1": 276, "x2": 150, "y2": 320, "color": "stamp", "hide": true}, {"id": "a5", "type": "arrow", "x1": 280, "y1": 338, "x2": 661, "y2": 356, "color": "stamp", "hide": true}, {"id": "io", "type": "text", "x": 20, "y": 446, "text": "", "size": 19, "color": "stamp"}], "steps": [{"set": {"bpm": {"g": "b"}, "apd": {"g": "b", "d": ["resolve(1037)"]}, "io": {"text": "logical page 1037 is not in the pool"}}, "out": []}, {"set": {"apd": {"d": ["resolve(1037)", "1037 < pages allocated: ok"]}, "io": {"text": "range check against the high-water mark"}}, "out": []}, {"set": {"a2": {"hide": false}, "dir": {"g": "b"}, "io": {"text": "directory page = 1037 / 512 + 1 = 3 ; slot = 1037 mod 512 = 13 ; byte offset = 13 * 8 = 104"}}, "out": []}, {"set": {"dir": {"d": ["page 3 holds ids 1024..1535", "slot 12  {file 1, page 9}", "slot 13  {file 2, page 5}", "slot 14  {file 1, page 10}"]}, "io": {"text": "entry = { file_id 2 , physical page 5 }"}}, "out": []}, {"set": {"a2": {"hide": true}, "a3": {"hide": false}, "dir": {"g": "none"}, "reg": {"g": "b", "d": ["file 1 = system", "file 2 = table_users   <-", "file 3 = table_orders"]}, "io": {"text": "file 2 = table_users  ->  dabbadb-data/table_users.dbb"}}, "out": []}, {"set": {"a3": {"hide": true}, "reg": {"g": "none"}, "apd": {"g": "none", "d": ["returns", "{ table_users.dbb, page 5 }"]}, "a4": {"hide": true}, "dm": {"g": "b", "k": "DiskManager", "d": ["readPage(table_users.dbb, 5)", "offset = 5 * 4096 = 20480"]}, "a5": {"hide": false}, "pg5": {"g": "d"}, "file": {"g": "none"}, "io": {"text": "seek to byte 20480, read 4096 bytes"}}, "out": []}, {"set": {"bpm": {"g": "d", "d": ["page 1037 is now in a frame", "page table updated"]}, "dm": {"g": "none"}, "a5": {"hide": true}, "pg5": {"g": "none"}, "apd": {"d": [""]}, "io": {"text": "the 4096 bytes land in the frame; the caller gets its guard"}}, "out": []}]}</script>
+    <div class="stepper-stage" role="group" aria-label="Finding logical page 1037 on disk"></div>
+    <ol class="stepper-steps">
+      <li><strong>A miss in the buffer pool.</strong> The pool only knows logical page ids. It asks the page directory where page 1037 lives.</li>
+      <li><strong>Is it a real page?</strong> The directory first compares the id with the number of pages ever allocated. An id past that is rejected with <code>InvalidLogicalPageId</code> without touching the disk.</li>
+      <li><strong>Find the directory entry.</strong> <code>directory.dbb</code> is a flat array of 8-byte entries, 512 per page, starting after a header page. Entry 1037 is in page 1037 / 512 + 1 = 3, slot 1037 mod 512 = 13, at byte offset 13 * 8 = 104. Directory pages are cached in memory, so this is usually not a disk read.</li>
+      <li><strong>Read the entry.</strong> Logical page 1037 is physical page 5 of the file with id 2. An entry whose file id is 0 would mean "never allocated".</li>
+      <li><strong>Name the file.</strong> The entry stores only a file id. The file registry maps the id to a name, and the path is the data directory, the name and <code>.dbb</code>.</li>
+      <li><strong>Read the page.</strong> The pool receives the location and calls the disk manager. Its whole job is arithmetic: page 5 of the file starts at byte 5 * 4096 = 20480, so it seeks there and reads one page.</li>
+      <li><strong>Back in the pool.</strong> The bytes are copied into the victim frame, the page table now maps 1037 to that frame, and the caller receives its page guard. The path from id to bytes was: pool, directory, registry, disk manager.</li>
+    </ol>
+    <figcaption><span class="tree-legend b"></span>current step. <span class="tree-legend d"></span>the page that is read. Numbers are real arithmetic from the directory format, for an example id.</figcaption>
+    </figure>
+    <h3>Allocating pages</h3>
+    <p>When the buffer pool needs a new page, <code>allocateInFile(name)</code> hands out the next unused logical id and the next free page of the named file, creating and registering the file the first time its name is seen. Allocation <em>reserves</em> the location without writing the page: nothing exists on disk until the new page is first flushed, which is why the pool zero-fills a new page rather than reading it.</p>
+    <p>Writes are ordered so that a crash can only waste a page, never give one page two owners. The file registry's counter is advanced before the directory entry that uses the new number, and the entry is written before the header announces that the id was handed out. The directory also checks every lookup against the highest id ever allocated, so a garbage id is an error without a disk read, and keeps recently used directory pages in memory (up to 4096 of them, 16 MiB), so most lookups need no I/O. A single file is limited to 2<sup>18</sup> pages (1 GiB).</p>
+
+    <h2 id="files">The data directory</h2>
+    <div class="code"><pre>dabbadb-data/
+├── dabbadb.lock          held by the running server; a second server is refused
+├── directory.dbb         logical page id  -&gt;  { file id, physical page }
+├── file_registry.dbb     file id  -&gt;  file name
+├── system.dbb            the two catalog tables (dabbadb_tables, dabbadb_columns)
+├── table_users.dbb       one file per table: its header page and data pages
+├── table_orders.dbb
+└── tmp/                  spill files for sorts, removed when the server starts</pre></div>
+    <p>One table, one file keeps unrelated tables from interleaving pages. Inside a table's file the header page comes first, and the data pages follow in the order they were appended.</p>
+
+    <h2 id="durability">Durability and limits</h2>
+    <ul>
+      <li><strong>No fsync.</strong> <code>writePage</code> flushes the stream into the operating system but does not force it to the device. A crash of the database process loses nothing that was written, but a power failure can.</li>
+      <li><strong>No write-ahead log.</strong> A page is written whole, in place, and nothing records what a statement intended to write. A crash between two page writes is not repaired on restart.</li>
+      <li><strong>Not portable.</strong> Numbers are stored in the machine's byte order, so a data directory cannot be moved between architectures of different endianness. The directory files carry a magic number so that a foreign file is rejected rather than misread.</li>
+      <li><strong>One process.</strong> The directory is locked with <code>dabbadb.lock</code> so two servers cannot share it.</li>
+    </ul>
+    <script src="../assets/rough.js"></script>
+    <script src="../assets/tree.js"></script>
+    <script src="../assets/stepper.js"></script>
+
+  </main>
+  <aside class="docs-toc" aria-label="In this page">
+    <p class="toc-title">In this page</p>
+    <ul><li><a href="#role">What it does</a></li><li><a href="#directory">From a logical page id to a file</a></li><li><a href="#files">The data directory</a></li><li><a href="#durability">Durability and limits</a></li></ul>
+  </aside>
+</div>
+<footer class="site-footer">
+  <div class="wrap wide"><p>DabbaDB is a learning project and is not production-ready.</p></div>
+</footer>
+<script src="../assets/site.js"></script>
+</body>
+</html>

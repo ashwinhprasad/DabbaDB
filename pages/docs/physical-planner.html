@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Physical Planner | DabbaDB docs</title>
+<meta name="description" content="How DabbaDB turns a logical plan into execution plan nodes: column positions, join renaming and filters fused into scans.">
+<link rel="icon" type="image/png" href="../assets/favicon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Caveat:wght@600;700&family=JetBrains+Mono:wght@400;600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body class="docs-page">
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap wide">
+    <a class="brand" href="../index.html"><img src="../assets/dabbadb_icon_logo.png" alt="" width="44" height="44">DabbaDB</a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="index.html" aria-current="page">Docs</a>
+      <a href="https://github.com/ashwinhprasad/DabbaDB">GitHub</a>
+    </nav>
+  </div>
+</header>
+<div class="wrap wide docs-layout">
+  <aside class="docs-side">
+    <details class="docs-menu" id="docs-menu" open>
+      <summary>Menu</summary>
+      <nav class="docs-nav" aria-label="Documentation">
+        <ul><li><a href="../index.html">Home</a></li></ul>
+        <h2>Getting started</h2>
+        <ul><li><a href="index.html">Overview</a></li><li><a href="quickstart.html">Quickstart</a></li></ul>
+        <h2>Frontend</h2>
+        <ul>
+          <li><a href="server-and-client.html">Server and client</a></li>
+          <li><a href="parser.html">DabbaDB Parser</a></li>
+          <li><a href="binder.html">DabbaDB Binder</a></li>
+        </ul>
+        <h2>Planning</h2>
+        <ul>
+          <li><a href="logical-planner.html">Logical Planner</a></li>
+          <li><a href="logical-optimizer.html">Logical Optimiser</a></li>
+          <li><a href="physical-planner.html" aria-current="page">Physical Planner</a></li>
+        </ul>
+        <h2>Query Execution</h2>
+        <ul>
+          <li><a href="execution-model.html">Execution Model</a></li>
+        </ul>
+        <h2>Storage</h2>
+        <ul>
+          <li><a href="access-methods.html">Access Methods</a></li>
+          <li><a href="buffer-pool-manager.html">Buffer Pool Manager</a></li>
+          <li><a href="disk-manager.html">Disk Manager</a></li>
+        </ul>
+        <h2>Project</h2>
+        <ul>
+          <li><a href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/running-tests.md">Running tests</a></li>
+          <li><a href="https://github.com/ashwinhprasad/DabbaDB">Source code</a></li>
+        </ul>
+      </nav>
+    </details>
+  </aside>
+  <main id="main" class="doc">
+    <h1>Physical Planner</h1>
+    <p class="lede">The physical planner turns the optimised logical plan into the execution layer's plan nodes. This is where "join these two inputs" becomes a nested-loop join, where names become column positions, and where a filter is fused into the scan it sits on.</p>
+
+    <h2 id="role">Where it sits</h2>
+    <div class="code"><pre>LogicalPlan ─▶ <strong>planPhysical</strong> ─▶ execution::AbstractPlanNode ─▶ ExecutionEngine ─▶ rows</pre></div>
+    <p>There is one entry point, in <code>physical_planner.h</code>:</p>
+    <div class="code"><pre>storage::Result&lt;execution::AbstractPlanNode::Ref&gt; planPhysical(const LogicalPlan&amp;);</pre></div>
+    <p>It is the only part of the planner library allowed to use the execution layer's types, which keeps the binder, logical planner and optimiser engine-neutral. The plan nodes it returns are immutable descriptions of a query. <code>ExecutionEngine</code> builds executors from them, runs them and returns the rows (see the <a href="execution-model.html">execution model</a>).</p>
+
+    <h2 id="mapping">What becomes what</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Logical</th><th>Physical</th><th>Notes</th></tr></thead>
+      <tbody>
+        <tr><td><code>Scan</code></td><td><code>SeqScanPlanNode</code></td><td>Reads the whole table, page by page.</td></tr>
+        <tr><td><code>Filter</code> over a <code>Scan</code></td><td><code>SeqScanPlanNode</code> with a predicate</td><td>Fused into the scan. See below.</td></tr>
+        <tr><td><code>Filter</code> over anything else</td><td><code>FilterPlanNode</code></td><td>A join, a sort or a stacked filter underneath.</td></tr>
+        <tr><td><code>Project</code></td><td><code>ProjectPlanNode</code></td><td></td></tr>
+        <tr><td><code>Join</code></td><td><code>NestedLoopJoinPlanNode</code></td><td>A cross join has a null predicate.</td></tr>
+        <tr><td><code>Aggregate</code></td><td><code>GroupByPlanNode</code></td><td>Sort-based. It wraps its child in a <code>SortPlanNode</code> on the keys, so the executor only has to watch for the key to change. With no keys the whole input is one group.</td></tr>
+        <tr><td><code>Sort</code></td><td><code>SortPlanNode</code></td><td></td></tr>
+        <tr><td><code>Insert</code>, <code>Update</code>, <code>Delete</code>, <code>CreateTable</code></td><td>the node of the same name</td><td></td></tr>
+      </tbody>
+    </table></div>
+
+    <h2 id="down">What changes on the way down</h2>
+    <p><strong>Columns become positions.</strong> A logical column reference names a base-table column. A physical one is an ordinal into its child's output schema. The planner resolves each expression against the output of the node it sits on, by finding the output column whose <code>source</code> is that <code>ColumnId</code>. If none matches, the node does not produce a column it reads, which is an internal error.</p>
+    <p><strong>Names become unique.</strong> A schema cannot hold two columns with one name, but a join of two tables that both have an <code>id</code> would. When the right side of a join would clash with the left, a <code>Project</code> is put over the right side that renames only the clashing columns to <code>qualifier.name</code>, or to a numbered variant if that is taken or too long. Positions do not change. Names the user chose are never altered, so <code>SELECT id, id</code> fails with <code>SchemaInvalid</code> from the project node.</p>
+    <div class="code"><pre>SELECT a.id, b.id AS bid FROM users a, users b WHERE a.id = b.id    (unoptimised)
+
+(project[id,bid]
+  (filter[id,name,balance,active,b.id,b.name,b.balance,b.active]
+    (nlj[id,name,balance,active,b.id,b.name,b.balance,b.active]
+      (scan[id,name,balance,active])
+      (project[b.id,b.name,b.balance,b.active] (scan[id,name,balance,active])))))</pre></div>
+    <p><strong>Unary minus is rewritten.</strong> The execution layer has no negate, so <code>-x</code> becomes <code>x * -1</code>.</p>
+
+    <h2 id="scan">Filters fused into scans</h2>
+    <p>When a <code>Filter</code> sits directly on a <code>Scan</code>, the planner does not emit two nodes. It gives the scan the predicate. The scan then evaluates the predicate itself, as it reads each page, and takes a row lock only on the rows that match. Rows that do not match are never locked for the rest of the transaction.</p>
+    <p>That makes the lock mode a physical decision, so the planner chooses it:</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Scan is under</th><th>Row lock on matching rows</th><th>Why</th></tr></thead>
+      <tbody>
+        <tr><td>a <code>SELECT</code></td><td>shared (<code>S</code>)</td><td>The rows are only read.</td></tr>
+        <tr><td><code>UPDATE</code> or <code>DELETE</code></td><td>exclusive (<code>X</code>)</td><td>The rows will be written. Locking them exclusively at once avoids taking <code>S</code> now and upgrading later, a pattern that invites deadlocks.</td></tr>
+      </tbody>
+    </table></div>
+    <p>A predicate may run while the scan holds a page latch only if every expression in it reports itself as <em>trivial</em>: cheap, pure, no I/O. Constants, column reads and arithmetic, comparison and logic over them are. A predicate that is not trivial is still pushed into the scan, which then evaluates it off the latch.</p>
+    <div class="code"><pre>SELECT name FROM users WHERE id &gt; 1
+(project[name] (scan[id,name,balance,active]))      the filter is inside the scan
+
+UPDATE users SET balance = balance + 1 WHERE id = 1
+(update[affected_rows] (scan[id,name,balance,active]))   the scan locks rows X</pre></div>
+    <p>Joins keep the shape the optimiser gave them. A join of narrowed inputs becomes:</p>
+    <div class="code"><pre>SELECT users.name FROM users, orders WHERE users.id = orders.user_id
+
+(project[name]
+  (nlj[id,name,user_id]
+    (project[id,name] (scan[id,name,balance,active]))
+    (project[user_id] (scan[oid,user_id,total]))))</pre></div>
+
+    <h2 id="nothing">Statements with nothing to run</h2>
+    <p>Two statements can succeed while having nothing to execute: <code>CREATE TABLE IF NOT EXISTS</code> of a table that already exists, and <code>DROP TABLE IF EXISTS</code> of one that does not. For these <code>planPhysical</code> returns an OK result holding a <em>null</em> plan. <code>Database::run</code> sees the null root and reports success with zero rows affected.</p>
+
+    <h2 id="unsupported">What it cannot plan yet</h2>
+    <p>Some logical nodes have no physical counterpart. These fail with <code>PlanInvalid</code>, which reaches the client as a <code>plan</code>-stage error:</p>
+    <ul>
+      <li><code>SELECT DISTINCT</code>: the execution layer has no distinct operator.</li>
+      <li><code>DROP TABLE</code> of an existing table: the system catalog cannot remove a table.</li>
+    </ul>
+    <p>Any other failure comes from a plan node's own <code>create()</code> factory, which validates its output schema, for example <code>SchemaInvalid</code> for a duplicate output name.</p>
+
+    <h2 id="optimiser">Is there a physical optimiser?</h2>
+    <div class="aside"><p>Not yet. Nothing runs between <code>planPhysical</code> and execution. The planner has no cost model and no table statistics, and the execution layer has one scan (sequential) and one join (nested loop), so there is no choice for such a pass to make. The scan fusion above is part of the translation itself, not a separate pass.</p></div>
+
+    <h2 id="tests">Tests</h2>
+    <p><code>tests/planner/physical_planner_test.cpp</code> prints each physical plan as a compact tree and compares it, which is where the examples on this page come from. It covers node shapes, join renaming, DML, the unsupported cases and the null plans. A second suite runs SQL against a real database and compares the results with and without optimisation.</p>
+
+  </main>
+  <aside class="docs-toc" aria-label="In this page">
+    <p class="toc-title">In this page</p>
+    <ul><li><a href="#role">Where it sits</a></li><li><a href="#mapping">What becomes what</a></li><li><a href="#down">What changes on the way down</a></li><li><a href="#scan">Filters fused into scans</a></li><li><a href="#nothing">Statements with nothing to run</a></li><li><a href="#unsupported">What it cannot plan yet</a></li><li><a href="#optimiser">Is there a physical optimiser?</a></li><li><a href="#tests">Tests</a></li></ul>
+  </aside>
+</div>
+<footer class="site-footer">
+  <div class="wrap wide"><p>DabbaDB is a learning project and is not production-ready.</p></div>
+</footer>
+<script src="../assets/site.js"></script>
+</body>
+</html>

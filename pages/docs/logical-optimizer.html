@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Logical Optimiser | DabbaDB docs</title>
+<meta name="description" content="How DabbaDB rewrites a logical plan with predicate and projection pushdown before it is turned into a physical plan.">
+<link rel="icon" type="image/png" href="../assets/favicon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Caveat:wght@600;700&family=JetBrains+Mono:wght@400;600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body class="docs-page">
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap wide">
+    <a class="brand" href="../index.html"><img src="../assets/dabbadb_icon_logo.png" alt="" width="44" height="44">DabbaDB</a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="index.html" aria-current="page">Docs</a>
+      <a href="https://github.com/ashwinhprasad/DabbaDB">GitHub</a>
+    </nav>
+  </div>
+</header>
+<div class="wrap wide docs-layout">
+  <aside class="docs-side">
+    <details class="docs-menu" id="docs-menu" open>
+      <summary>Menu</summary>
+      <nav class="docs-nav" aria-label="Documentation">
+        <ul><li><a href="../index.html">Home</a></li></ul>
+        <h2>Getting started</h2>
+        <ul><li><a href="index.html">Overview</a></li><li><a href="quickstart.html">Quickstart</a></li></ul>
+        <h2>Frontend</h2>
+        <ul>
+          <li><a href="server-and-client.html">Server and client</a></li>
+          <li><a href="parser.html">DabbaDB Parser</a></li>
+          <li><a href="binder.html">DabbaDB Binder</a></li>
+        </ul>
+        <h2>Planning</h2>
+        <ul>
+          <li><a href="logical-planner.html">Logical Planner</a></li>
+          <li><a href="logical-optimizer.html" aria-current="page">Logical Optimiser</a></li>
+          <li><a href="physical-planner.html">Physical Planner</a></li>
+        </ul>
+        <h2>Query Execution</h2>
+        <ul>
+          <li><a href="execution-model.html">Execution Model</a></li>
+        </ul>
+        <h2>Storage</h2>
+        <ul>
+          <li><a href="access-methods.html">Access Methods</a></li>
+          <li><a href="buffer-pool-manager.html">Buffer Pool Manager</a></li>
+          <li><a href="disk-manager.html">Disk Manager</a></li>
+        </ul>
+        <h2>Project</h2>
+        <ul>
+          <li><a href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/running-tests.md">Running tests</a></li>
+          <li><a href="https://github.com/ashwinhprasad/DabbaDB">Source code</a></li>
+        </ul>
+      </nav>
+    </details>
+  </aside>
+  <main id="main" class="doc">
+    <h1>Logical Optimiser</h1>
+    <p class="lede">The optimiser rewrites a logical plan into an equivalent one that does less work. It has two rules: it moves filters down towards the tables, and it narrows what flows into a join.</p>
+
+    <h2 id="role">Where it sits</h2>
+    <div class="code"><pre>planLogical ─▶ LogicalPlan ─▶ <strong>optimizeLogical</strong> ─▶ LogicalPlan ─▶ physical planner</pre></div>
+    <p><code>Database::run</code> calls <code>optimizeLogical</code> on every statement, between the <a href="logical-planner.html">logical planner</a> and the <a href="physical-planner.html">physical planner</a>. <code>planStatement</code> does not call it, so code that wants the literal plan still gets it.</p>
+
+    <h2 id="rules">Rules and the pipeline</h2>
+    <p>A rule is an <code>OptimizerRule</code> with one method, <code>apply(plan) -&gt; plan</code>. It takes ownership of a plan and returns an equivalent one. A rule must obey three conditions:</p>
+    <ul>
+      <li>The result has the same output columns and the same rows.</li>
+      <li>It is safe on any plan the logical planner produces, and on the output of any other rule.</li>
+      <li>It is idempotent: running it on its own output changes nothing.</li>
+    </ul>
+    <p><code>LogicalOptimizer</code> is an ordered list of rules, applied once each. <code>LogicalOptimizer::standard()</code> holds the defaults, in this order:</p>
+    <ol>
+      <li><strong>PredicatePushdown</strong>, so the filters are where they belong.</li>
+      <li><strong>ProjectionPushdown</strong>, which has to see those filters to know which columns they read.</li>
+    </ol>
+    <p>To add a rule, write an <code>OptimizerRule</code> and register it in <code>standard()</code>.</p>
+    <div class="aside"><p>Join ordering is not one of the rules yet. It is being worked on.</p></div>
+
+    <h2 id="predicate">Predicate pushdown</h2>
+    <p>The planner puts the whole <code>WHERE</code> clause in one filter above all the joins. Joining first and filtering afterwards wastes work, so this rule sinks each condition to the lowest node that still has the columns it needs.</p>
+    <ul>
+      <li>A filter is split on its top-level <code>AND</code>s, and each piece is placed on its own. An <code>OR</code> is never split.</li>
+      <li>At a join, the join's own condition is split too. A piece that reads only left-side columns goes down the left input, and likewise for the right.</li>
+      <li>A piece that needs both sides stays at the join and becomes (part of) its condition. That is how <code>FROM a, b WHERE a.x = b.y</code> turns a cross join into an inner join.</li>
+      <li>A piece that reads no columns at all, such as <code>1 = 1</code>, stays where it is.</li>
+      <li>Stacked filters merge as a side effect.</li>
+      <li>Filtering and sorting commute, so a piece passes down through a <code>Sort</code>.</li>
+    </ul>
+    <p>Some nodes are <em>barriers</em> that nothing crosses: <code>Project</code>, <code>Distinct</code> and <code>Aggregate</code>. A <code>HAVING</code> filter therefore stays above its aggregate, while a <code>WHERE</code> filter, which started below it, stays below. <code>Update</code> and <code>Delete</code> are rewritten only inside their child, whose shape does not change.</p>
+    <p>Take <code>SELECT users.name FROM users, orders WHERE users.id = orders.user_id AND users.active AND orders.total &gt; 10</code>. The planner builds one filter over a cross join. The rule splits that filter and puts each piece where it belongs:</p>
+    <figure class="tree-figure">
+    <div class="tree-row">
+      <div class="tree-col"><p class="tree-cap">Before: as planned</p><div class="tree"></div></div>
+      <div class="tree-arrow" aria-hidden="true">predicate pushdown</div>
+      <div class="tree-col"><p class="tree-cap">After predicate pushdown</p><div class="tree"></div></div>
+    </div>
+    <script type="application/json" class="tree-data">[{"k": "Project", "d": "users.name", "c": [{"k": "Filter", "d": ["users.id = orders.user_id", "AND users.active", "AND orders.total > 10"], "g": "c", "c": [{"k": "Join", "d": "cross", "g": "c", "c": [{"k": "Scan", "d": "users"}, {"k": "Scan", "d": "orders"}]}]}]}, {"k": "Project", "d": "users.name", "c": [{"k": "Join", "d": "inner: users.id = orders.user_id", "g": "d", "c": [{"k": "Filter", "d": "users.active", "g": "d", "c": [{"k": "Scan", "d": "users"}]}, {"k": "Filter", "d": "orders.total > 10", "g": "d", "c": [{"k": "Scan", "d": "orders"}]}]}]}]</script>
+    <noscript><div class="code"><pre>(project (users.name)
+  (filter (and (and (= users.id orders.user_id) users.active) (&gt; orders.total 10))
+    (cross-join (scan users) (scan orders))))
+
+=&gt;
+
+(project (users.name)
+  (join (= users.id orders.user_id)
+    (filter users.active (scan users))
+    (filter (&gt; orders.total 10) (scan orders))))</pre></div></noscript>
+    <figcaption><span class="tree-legend c"></span>rewritten by the rule. <span class="tree-legend d"></span>the result: the three conditions were split. <code>users.active</code> and <code>orders.total &gt; 10</code> sank to their own scans, and the one that needs both sides became the join condition, so the cross join is now an inner join.</figcaption>
+    </figure>
+
+    <h2 id="projection">Projection pushdown</h2>
+    <p>A join builds wide rows, left columns then right. If the query only reads a few of them, there is no point carrying the rest. This rule works out which columns every join input must supply, and puts a <code>Project</code> of just those over any input that produces more.</p>
+    <p>It starts from the top and works down, collecting the columns each node reads: a filter's predicate, a join's condition, a project's expressions, a sort's keys, an aggregate's keys and arguments. At each join input it adds a narrowing <code>Project</code> if that drops something.</p>
+    <ul>
+      <li>The outermost <code>Project</code> of a <code>SELECT</code> is never changed, since it defines the result.</li>
+      <li>A plan with no join is left as it is. A scan cannot be told which columns to decode, so a <code>Project</code> directly over it would only add work.</li>
+      <li>At least one column is always kept, so <code>SELECT 1 FROM a, b</code> does not produce an empty project.</li>
+      <li>An input with a computed column is left whole, because a computed column has no source to name it by.</li>
+      <li><code>Distinct</code> compares whole rows, so nothing below it is dropped. An <code>Aggregate</code>'s input is pruned below but not narrowed here, because a project of just the read columns could end up with two columns of one name (<code>c.id</code> and <code>o.id</code>).</li>
+      <li><code>Update</code> and <code>Delete</code> are never touched. They need whole rows to address them.</li>
+    </ul>
+    <p>Carrying on with the same query, the plan after predicate pushdown is the left tree below:</p>
+    <figure class="tree-figure">
+    <div class="tree-row">
+      <div class="tree-col"><p class="tree-cap">Before</p><div class="tree"></div></div>
+      <div class="tree-arrow" aria-hidden="true">projection pushdown</div>
+      <div class="tree-col"><p class="tree-cap">After projection pushdown</p><div class="tree"></div></div>
+    </div>
+    <script type="application/json" class="tree-data">[{"k": "Project", "d": "users.name", "c": [{"k": "Join", "d": "inner: users.id = orders.user_id", "c": [{"k": "Filter", "d": "users.active", "c": [{"k": "Scan", "d": "users"}]}, {"k": "Filter", "d": "orders.total > 10", "c": [{"k": "Scan", "d": "orders"}]}]}]}, {"k": "Project", "d": "users.name", "c": [{"k": "Join", "d": "inner: users.id = orders.user_id", "c": [{"k": "Project", "d": "users.id, users.name", "g": "d", "c": [{"k": "Filter", "d": "users.active", "c": [{"k": "Scan", "d": "users"}]}]}, {"k": "Project", "d": "orders.user_id", "g": "d", "c": [{"k": "Filter", "d": "orders.total > 10", "c": [{"k": "Scan", "d": "orders"}]}]}]}]}]</script>
+    <noscript><div class="code"><pre>(project (users.name)
+  (join (= users.id orders.user_id)
+    (project (users.id users.name) (filter users.active (scan users)))
+    (project (orders.user_id) (filter (&gt; orders.total 10) (scan orders)))))</pre></div></noscript>
+    <figcaption><span class="tree-legend d"></span>new <code>Project</code> nodes on top of each join input. They keep only what the join and the final <code>Project</code> read: <code>users.id</code>, <code>users.name</code> and <code>orders.user_id</code>. <code>users.active</code> and <code>orders.total</code> are used by the filters underneath, so they stop there and never travel into the join.</figcaption>
+    </figure>
+
+    <h2 id="together">Both rules together</h2>
+    <p>Run in order, the two rules give a plan where every table is filtered and trimmed before it reaches the join. In text form, the plan from the last figure is:</p>
+    <div class="code"><pre>SELECT users.name FROM users, orders
+WHERE users.id = orders.user_id AND users.active AND orders.total &gt; 10
+
+(project (users.name)
+  (join (= users.id orders.user_id)
+    (project (users.id users.name) (filter users.active (scan users)))
+    (project (orders.user_id) (filter (&gt; orders.total 10) (scan orders)))))</pre></div>
+    <p>With grouping, the <code>WHERE</code> part still sinks below the aggregate and the <code>HAVING</code> part stays above it:</p>
+    <div class="code"><pre>SELECT u.name, COUNT(*) FROM users u, orders o
+WHERE u.id = o.user_id AND u.active GROUP BY u.name HAVING COUNT(*) &gt; 1
+
+(project (u.name (as agg0 expr2))
+  (filter (&gt; agg0 1)
+    (aggregate (keys u.name) (aggs (count *))
+      (join (= u.id o.user_id)
+        (project (u.id u.name) (filter u.active (scan users u)))
+        (project (o.user_id) (scan orders o))))))</pre></div>
+
+    <h2 id="helpers">Under the hood</h2>
+    <p>Both rules are built on a few helpers in <code>plan_rewrite</code>, private to the planner library. <code>withChildren</code> rebuilds a node over new children, moving its predicate, expressions and names across. <code>outputIds</code> lists the base-table columns a plan outputs as straight copies. <code>coveredBy</code> checks that every column an expression reads is among them. Together with the <code>source</code> field on each output column, this is why a rewrite never has to renumber anything.</p>
+    <div class="aside"><p><strong>Join ordering is not available yet.</strong> Joins keep the order they were written in (<code>FROM a, b, c</code> is <code>((a x b) x c)</code>), and there is no cost model to choose a better one. It is being worked on. Until then neither rule changes <em>how</em> a join runs: the optimiser only makes the inputs of a join smaller.</p></div>
+
+    <h2 id="tests">Tests</h2>
+    <p><code>tests/planner/optimizer_test.cpp</code> covers each rule on its own, the standard pipeline, the aggregate cases and the idempotence of each rule. <code>physical_planner_test</code> also runs SQL against a real database and compares the optimised and unoptimised results.</p>
+    <script src="../assets/rough.js"></script>
+    <script src="../assets/tree.js"></script>
+
+  </main>
+  <aside class="docs-toc" aria-label="In this page">
+    <p class="toc-title">In this page</p>
+    <ul><li><a href="#role">Where it sits</a></li><li><a href="#rules">Rules and the pipeline</a></li><li><a href="#predicate">Predicate pushdown</a></li><li><a href="#projection">Projection pushdown</a></li><li><a href="#together">Both rules together</a></li><li><a href="#helpers">Under the hood</a></li><li><a href="#tests">Tests</a></li></ul>
+  </aside>
+</div>
+<footer class="site-footer">
+  <div class="wrap wide"><p>DabbaDB is a learning project and is not production-ready.</p></div>
+</footer>
+<script src="../assets/site.js"></script>
+</body>
+</html>

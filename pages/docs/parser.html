@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DabbaDB Parser | DabbaDB docs</title>
+<meta name="description" content="How DabbaDB turns SQL text into a syntax tree: the lexer, the grammar and its errors.">
+<link rel="icon" type="image/png" href="../assets/favicon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Caveat:wght@600;700&family=JetBrains+Mono:wght@400;600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body class="docs-page">
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap wide">
+    <a class="brand" href="../index.html"><img src="../assets/dabbadb_icon_logo.png" alt="" width="44" height="44">DabbaDB</a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="index.html" aria-current="page">Docs</a>
+      <a href="https://github.com/ashwinhprasad/DabbaDB">GitHub</a>
+    </nav>
+  </div>
+</header>
+<div class="wrap wide docs-layout">
+  <aside class="docs-side">
+    <details class="docs-menu" id="docs-menu" open>
+      <summary>Menu</summary>
+      <nav class="docs-nav" aria-label="Documentation">
+        <ul><li><a href="../index.html">Home</a></li></ul>
+        <h2>Getting started</h2>
+        <ul><li><a href="index.html">Overview</a></li><li><a href="quickstart.html">Quickstart</a></li></ul>
+        <h2>Frontend</h2>
+        <ul>
+          <li><a href="server-and-client.html">Server and client</a></li>
+          <li><a href="parser.html" aria-current="page">DabbaDB Parser</a></li>
+          <li><a href="binder.html">DabbaDB Binder</a></li>
+        </ul>
+        <h2>Planning</h2>
+        <ul>
+          <li><a href="logical-planner.html">Logical Planner</a></li>
+          <li><a href="logical-optimizer.html">Logical Optimiser</a></li>
+          <li><a href="physical-planner.html">Physical Planner</a></li>
+        </ul>
+        <h2>Query Execution</h2>
+        <ul>
+          <li><a href="execution-model.html">Execution Model</a></li>
+        </ul>
+        <h2>Storage</h2>
+        <ul>
+          <li><a href="access-methods.html">Access Methods</a></li>
+          <li><a href="buffer-pool-manager.html">Buffer Pool Manager</a></li>
+          <li><a href="disk-manager.html">Disk Manager</a></li>
+        </ul>
+        <h2>Project</h2>
+        <ul>
+          <li><a href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/running-tests.md">Running tests</a></li>
+          <li><a href="https://github.com/ashwinhprasad/DabbaDB">Source code</a></li>
+        </ul>
+      </nav>
+    </details>
+  </aside>
+  <main id="main" class="doc">
+    <h1>DabbaDB Parser</h1>
+    <p class="lede">The parser turns SQL text into a syntax tree. It checks grammar and nothing else: it does not know which tables exist, what a column's type is, or whether a function is real.</p>
+
+    <h2 id="role">Where it sits</h2>
+    <p>The parser is the first stage a statement meets inside <code>Database::execute</code>. Its output goes to the <a href="binder.html">binder</a>, which gives the tree its meaning.</p>
+    <div class="code"><pre>SQL text ─▶ tokenize ─▶ tokens ─▶ parse ─▶ AST ─▶ binder ─▶ ...
+           (lexer.cpp)          (parser.cpp)  (ast.h)</pre></div>
+    <p>It lives in <code>src/parser</code> and depends on nothing but the column types of the access-method layer. Two functions form its public surface:</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Function</th><th>Does</th></tr></thead>
+      <tbody>
+        <tr><td><code>parse(sql)</code></td><td>Parses exactly one statement. A trailing <code>;</code> is allowed, anything after it is an error.</td></tr>
+        <tr><td><code>parseExpression(sql)</code></td><td>Parses a single standalone expression. A seam for tests and tools.</td></tr>
+      </tbody>
+    </table></div>
+    <p>Both return a <code>ParseResult&lt;T&gt;</code>: either a value or a <code>ParseError</code>. It is the parser's own result type, so the SQL front end does not depend on the storage engine's error codes.</p>
+
+    <h2 id="lexer">The lexer</h2>
+    <p><code>tokenize</code> splits the text into tokens and always ends the list with an <code>End</code> token. Every token records the line and column it started at, both 1-based.</p>
+    <ul>
+      <li><strong>Keywords</strong> are case-insensitive, and the lexer stores their canonical upper-case spelling. A reserved word cannot be a bare name. Quote it, as in <code>"order"</code>, to use it as one.</li>
+      <li><strong>Identifiers</strong> keep the case they were written in. A <code>"double quoted"</code> identifier may contain anything, uses <code>""</code> for a literal quote, and is never treated as a keyword or a type name.</li>
+      <li><strong>Strings</strong> use single quotes, with <code>''</code> for a literal quote, and may span lines.</li>
+      <li><strong>Numbers</strong> are an <code>Integer</code> (digits only) or a <code>Float</code> (a fraction and/or an exponent). A malformed number such as <code>1e</code> is an error.</li>
+      <li><strong>Comments</strong>, <code>-- to end of line</code> and <code>/* block */</code>, are skipped like whitespace.</li>
+      <li><strong>Symbols</strong>: <code>= &lt;&gt; != &lt; &lt;= &gt; &gt;= + - * / ( ) , . ;</code>. Both <code>&lt;&gt;</code> and <code>!=</code> mean not-equal.</li>
+    </ul>
+    <p>The lexer fails on an unterminated string or comment, a malformed number, or a character that cannot start any token.</p>
+    <div class="aside"><p>Some keywords are reserved for features that do not exist yet: <code>ORDER</code>, <code>LIMIT</code>, <code>OFFSET</code>, <code>LEFT</code>, <code>RIGHT</code>, <code>FULL</code>, <code>OUTER</code>, <code>UNION</code>, <code>IS</code>, <code>IN</code>, <code>LIKE</code> and <code>BETWEEN</code>. Reserving them makes <code>SELECT ... ORDER BY</code> fail with "ORDER is not supported" instead of reading <code>ORDER</code> as a column alias, and adding the feature later does not break anyone's names.</p></div>
+
+    <h2 id="grammar">The grammar</h2>
+    <div class="code"><pre>SELECT [DISTINCT] item {, item}
+  FROM table [[AS] alias]
+  { , table [[AS] alias]
+  | [INNER] JOIN table [[AS] alias] ON expr
+  | CROSS JOIN table [[AS] alias] }
+  [WHERE expr]
+  [GROUP BY expr {, expr}]
+  [HAVING expr]
+INSERT INTO table VALUES (expr {, expr}) {, (expr {, expr})}
+UPDATE table SET column = expr {, column = expr} [WHERE expr]
+DELETE FROM table [WHERE expr]
+CREATE TABLE [IF NOT EXISTS] table (column type {, column type})
+DROP TABLE [IF EXISTS] table
+BEGIN [TRANSACTION] | COMMIT [TRANSACTION] | END [TRANSACTION] | ROLLBACK [TRANSACTION]</pre></div>
+    <p>An <code>item</code> is <code>*</code>, <code>table.*</code> or <code>expr [[AS] alias]</code>. A <code>type</code> is one of <code>INT</code> / <code>INTEGER</code> / <code>INT32</code>, <code>BIGINT</code> / <code>INT64</code>, <code>DOUBLE</code> / <code>FLOAT</code> / <code>REAL</code>, <code>BOOL</code> / <code>BOOLEAN</code>, <code>CHAR(n)</code> and <code>VARCHAR(n)</code>. A comma in <code>FROM</code> is a cross join, exactly like <code>CROSS JOIN</code>, and a bare <code>JOIN</code> means <code>INNER JOIN</code>.</p>
+
+    <h2 id="expressions">Expressions</h2>
+    <p>The parser is hand-written recursive descent with one function per precedence level. From loosest to tightest binding:</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Level</th><th>Operators</th><th>Notes</th></tr></thead>
+      <tbody>
+        <tr><td>1</td><td><code>OR</code></td><td>Left-associative.</td></tr>
+        <tr><td>2</td><td><code>AND</code></td><td>Left-associative.</td></tr>
+        <tr><td>3</td><td><code>NOT</code></td><td>Looser than comparison, so <code>NOT a = b</code> is <code>NOT (a = b)</code>.</td></tr>
+        <tr><td>4</td><td><code>= &lt;&gt; != &lt; &lt;= &gt; &gt;=</code></td><td>Do not chain. <code>a &lt; b &lt; c</code> is a syntax error rather than a silent left fold.</td></tr>
+        <tr><td>5</td><td><code>+ -</code></td><td>Left-associative.</td></tr>
+        <tr><td>6</td><td><code>* /</code></td><td>Left-associative.</td></tr>
+        <tr><td>7</td><td>unary <code>-</code></td><td><code>-5</code> becomes the literal <code>-5</code>, so the smallest 64-bit integer can be written. Anything else becomes a negate node.</td></tr>
+        <tr><td>8</td><td>primary</td><td>A literal, a column reference (<code>c</code> or <code>t.c</code>), a call (<code>name(expr)</code> or <code>name(*)</code>), or a parenthesised expression.</td></tr>
+      </tbody>
+    </table></div>
+    <p>A call is parsed for <em>any</em> name. Whether <code>COUNT</code> or <code>FOO</code> is a real function is the binder's decision.</p>
+    <p>Recursion is bounded so a hostile statement cannot overflow the stack. Nested parentheses, <code>NOT</code> and unary minus may go 200 levels deep, and a finished expression tree may be at most 1000 operators tall. That second cap also protects every later walk over the tree, including its destructor.</p>
+
+    <h2 id="ast">The syntax tree</h2>
+    <p>The tree in <code>ast.h</code> records what was <em>written</em>, not what it means. A column reference is only a name, a table may not exist, and an integer literal is always a 64-bit integer, which the binder narrows later. Names keep the exact case they were written in, since the parser does no case folding.</p>
+    <p><strong>Expressions</strong> are a small class hierarchy tagged by <code>ExprKind</code>:</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Kind</th><th>Holds</th></tr></thead>
+      <tbody>
+        <tr><td><code>Literal</code></td><td>An int64, double, bool or string. There is no NULL literal, because the engine has no NULLs.</td></tr>
+        <tr><td><code>ColumnRef</code></td><td>An optional qualifier and a column name. The qualifier may be a table or an alias.</td></tr>
+        <tr><td><code>Unary</code></td><td><code>NOT</code> or negate, and an operand.</td></tr>
+        <tr><td><code>Binary</code></td><td>An operator (<code>+ - * / = &lt;&gt; &lt; &lt;= &gt; &gt;= AND OR</code>) and two operands.</td></tr>
+        <tr><td><code>Star</code></td><td><code>*</code> or <code>t.*</code>. Only ever a whole select item.</td></tr>
+        <tr><td><code>Call</code></td><td>A name as written, an argument, and a flag for <code>(*)</code>.</td></tr>
+      </tbody>
+    </table></div>
+    <p>Every expression also stores its <code>SourcePos</code> and the height of the tree under it.</p>
+    <p><strong>Statements</strong> are a <code>std::variant</code>: <code>SelectStatement</code>, <code>InsertStatement</code>, <code>UpdateStatement</code>, <code>DeleteStatement</code>, <code>CreateTableStatement</code>, <code>DropTableStatement</code> and <code>TransactionStatement</code>. A select holds its items, its <code>FROM</code> table, a list of joins, and optional <code>WHERE</code>, <code>GROUP BY</code> and <code>HAVING</code>. Nodes a later stage may need to blame, such as a table name or an assigned column, carry their position. A column type in <code>CREATE TABLE</code> is mapped straight onto the storage engine's column type as it is parsed.</p>
+    <p><code>toString</code> prints any tree as a compact S-expression. It is meant for logs and for asserting on a whole tree in one comparison, and is not SQL:</p>
+    <div class="code"><pre>a + 1 * 2                  (+ a (* 1 2))
+NOT x AND y                (and (not x) y)
+SELECT a AS x FROM t u     (select (items (as a x)) (from (as t u)))
+DELETE FROM t WHERE a=1    (delete t (where (= a 1)))
+COUNT(*), SUM(x)           (call COUNT *), (call SUM x)</pre></div>
+
+    <h2 id="errors">Errors</h2>
+    <p>A <code>ParseError</code> is a message and the position of the token that caused it. It prints as <code>line:column: message</code>. The parser stops at the first error. The server reports it at the <code>parse</code> stage with the line and column, and the prompt draws the caret. A few message shapes recur:</p>
+    <div class="code"><pre><span class="out">1:10: expected 'FROM' but found 'FORM'
+1:1: UNION is not supported
+3:11: expected an expression but found '='
+1:18: expected end of input after ';' (only one statement is allowed)
+1:23: column constraints (found 'NOT') are not supported</span></pre></div>
+    <p>When a reserved word turns up where a name belongs, the message says to quote it.</p>
+
+    <h2 id="unsupported">What it refuses</h2>
+    <p>Each of these is rejected with an error that names the construct:</p>
+    <ul>
+      <li><code>NULL</code> and <code>IS NULL</code></li>
+      <li><code>ORDER BY</code>, <code>LIMIT</code> and <code>OFFSET</code></li>
+      <li>Outer joins and <code>UNION</code></li>
+      <li><code>IN</code>, <code>LIKE</code> and <code>BETWEEN</code></li>
+      <li><code>INSERT</code> with a column list or a <code>SELECT</code></li>
+      <li>Column constraints such as <code>NOT NULL</code> or <code>PRIMARY KEY</code></li>
+      <li>More than one statement in one string</li>
+    </ul>
+    <p>Duplicate column names in <code>CREATE TABLE</code>, and whether lengths fit a page, are also not the parser's problem. The schema layer decides those.</p>
+
+    <h2 id="tests">Tests</h2>
+    <p>The tests are in <code>tests/parser</code>: <code>lexer_test</code> for tokens, <code>expression_test</code> for precedence and literals, <code>select_test</code>, <code>dml_test</code> and <code>ddl_test</code> for each statement kind, and <code>error_test</code> for messages and positions.</p>
+
+  </main>
+  <aside class="docs-toc" aria-label="In this page">
+    <p class="toc-title">In this page</p>
+    <ul><li><a href="#role">Where it sits</a></li><li><a href="#lexer">The lexer</a></li><li><a href="#grammar">The grammar</a></li><li><a href="#expressions">Expressions</a></li><li><a href="#ast">The syntax tree</a></li><li><a href="#errors">Errors</a></li><li><a href="#unsupported">What it refuses</a></li><li><a href="#tests">Tests</a></li></ul>
+  </aside>
+</div>
+<footer class="site-footer">
+  <div class="wrap wide"><p>DabbaDB is a learning project and is not production-ready.</p></div>
+</footer>
+<script src="../assets/site.js"></script>
+</body>
+</html>

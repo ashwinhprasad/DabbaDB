@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Overview | DabbaDB docs</title>
+<meta name="description" content="Documentation for DabbaDB, a toy SQL database in C++.">
+<link rel="icon" type="image/png" href="../assets/favicon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Caveat:wght@600;700&family=JetBrains+Mono:wght@400;600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body class="docs-page">
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap wide">
+    <a class="brand" href="../index.html"><img src="../assets/dabbadb_icon_logo.png" alt="" width="44" height="44">DabbaDB</a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="index.html" aria-current="page">Docs</a>
+      <a href="https://github.com/ashwinhprasad/DabbaDB">GitHub</a>
+    </nav>
+  </div>
+</header>
+<div class="wrap wide docs-layout">
+  <aside class="docs-side">
+    <details class="docs-menu" id="docs-menu" open>
+      <summary>Menu</summary>
+      <nav class="docs-nav" aria-label="Documentation">
+        <ul><li><a href="../index.html">Home</a></li></ul>
+        <h2>Getting started</h2>
+        <ul><li><a href="index.html" aria-current="page">Overview</a></li><li><a href="quickstart.html">Quickstart</a></li></ul>
+        <h2>Frontend</h2>
+        <ul>
+          <li><a href="server-and-client.html">Server and client</a></li>
+          <li><a href="parser.html">DabbaDB Parser</a></li>
+          <li><a href="binder.html">DabbaDB Binder</a></li>
+        </ul>
+        <h2>Planning</h2>
+        <ul>
+          <li><a href="logical-planner.html">Logical Planner</a></li>
+          <li><a href="logical-optimizer.html">Logical Optimiser</a></li>
+          <li><a href="physical-planner.html">Physical Planner</a></li>
+        </ul>
+        <h2>Query Execution</h2>
+        <ul>
+          <li><a href="execution-model.html">Execution Model</a></li>
+        </ul>
+        <h2>Storage</h2>
+        <ul>
+          <li><a href="access-methods.html">Access Methods</a></li>
+          <li><a href="buffer-pool-manager.html">Buffer Pool Manager</a></li>
+          <li><a href="disk-manager.html">Disk Manager</a></li>
+        </ul>
+        <h2>Project</h2>
+        <ul>
+          <li><a href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/running-tests.md">Running tests</a></li>
+          <li><a href="https://github.com/ashwinhprasad/DabbaDB">Source code</a></li>
+        </ul>
+      </nav>
+    </details>
+  </aside>
+  <main id="main" class="doc">
+    <h1>DabbaDB documentation</h1>
+    <p class="lede">DabbaDB is a SQL database written in C++ from scratch. It is built as a stack of small layers, and each layer has its own write-up.</p>
+
+    <h2 id="start">Start here</h2>
+    <p>The <a href="quickstart.html">quickstart</a> builds DabbaDB from source with Docker and runs your first query. It takes a Docker install and a few commands.</p>
+
+    <h2 id="layers">How the layers fit together</h2>
+    <p>A SQL statement enters at the top and works its way down. Each layer only talks to the one below it.</p>
+    <dl class="layer-list">
+      <dt><a href="server-and-client.html">Server and client</a></dt><dd>A gRPC server, an interactive SQL prompt, and a small web UI.</dd>
+      <dt><a href="parser.html">Parser, binder, planner</a></dt><dd>SQL text to a typed, name-resolved logical plan.</dd>
+      <dt><a href="execution-model.html">Execution</a></dt><dd>Volcano-style pull executors, with predicate pushdown into scans.</dd>
+      <dt><a href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/transactions.md">Transactions</a></dt><dd>Multigranularity locking, repeatable read and rollback.</dd>
+      <dt><a href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/catalog/README.md">Catalog</a></dt><dd>A system catalog stored in its own heap tables.</dd>
+      <dt><a href="access-methods.html">Access methods</a></dt><dd>Typed schemas, rows and slotted-page heap files.</dd>
+      <dt><a href="buffer-pool-manager.html">Storage</a></dt><dd>Disk manager, page directory, buffer pool and page guards.</dd>
+    </dl>
+    <p>The <a href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/architecture.md">architecture overview</a> has the full stack diagram.</p>
+
+    <h2 id="reference">Reference</h2>
+    <p>The layer guides live in the repository as Markdown, so they stay next to the code they describe. They open on GitHub. Start at the <a href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/index.md">docs index</a>, or see <a href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/running-tests.md">running tests</a> for the test setup.</p>
+
+  </main>
+  <aside class="docs-toc" aria-label="In this page">
+    <p class="toc-title">In this page</p>
+    <ul><li><a href="#start">Start here</a></li><li><a href="#layers">How the layers fit together</a></li><li><a href="#reference">Reference</a></li></ul>
+  </aside>
+</div>
+<footer class="site-footer">
+  <div class="wrap wide"><p>DabbaDB is a learning project and is not production-ready.</p></div>
+</footer>
+<script src="../assets/site.js"></script>
+</body>
+</html>

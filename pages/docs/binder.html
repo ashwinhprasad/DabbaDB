@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DabbaDB Binder | DabbaDB docs</title>
+<meta name="description" content="How DabbaDB resolves names and checks types against the catalog before planning a query.">
+<link rel="icon" type="image/png" href="../assets/favicon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Caveat:wght@600;700&family=JetBrains+Mono:wght@400;600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body class="docs-page">
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap wide">
+    <a class="brand" href="../index.html"><img src="../assets/dabbadb_icon_logo.png" alt="" width="44" height="44">DabbaDB</a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="index.html" aria-current="page">Docs</a>
+      <a href="https://github.com/ashwinhprasad/DabbaDB">GitHub</a>
+    </nav>
+  </div>
+</header>
+<div class="wrap wide docs-layout">
+  <aside class="docs-side">
+    <details class="docs-menu" id="docs-menu" open>
+      <summary>Menu</summary>
+      <nav class="docs-nav" aria-label="Documentation">
+        <ul><li><a href="../index.html">Home</a></li></ul>
+        <h2>Getting started</h2>
+        <ul><li><a href="index.html">Overview</a></li><li><a href="quickstart.html">Quickstart</a></li></ul>
+        <h2>Frontend</h2>
+        <ul>
+          <li><a href="server-and-client.html">Server and client</a></li>
+          <li><a href="parser.html">DabbaDB Parser</a></li>
+          <li><a href="binder.html" aria-current="page">DabbaDB Binder</a></li>
+        </ul>
+        <h2>Planning</h2>
+        <ul>
+          <li><a href="logical-planner.html">Logical Planner</a></li>
+          <li><a href="logical-optimizer.html">Logical Optimiser</a></li>
+          <li><a href="physical-planner.html">Physical Planner</a></li>
+        </ul>
+        <h2>Query Execution</h2>
+        <ul>
+          <li><a href="execution-model.html">Execution Model</a></li>
+        </ul>
+        <h2>Storage</h2>
+        <ul>
+          <li><a href="access-methods.html">Access Methods</a></li>
+          <li><a href="buffer-pool-manager.html">Buffer Pool Manager</a></li>
+          <li><a href="disk-manager.html">Disk Manager</a></li>
+        </ul>
+        <h2>Project</h2>
+        <ul>
+          <li><a href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/running-tests.md">Running tests</a></li>
+          <li><a href="https://github.com/ashwinhprasad/DabbaDB">Source code</a></li>
+        </ul>
+      </nav>
+    </details>
+  </aside>
+  <main id="main" class="doc">
+    <h1>DabbaDB Binder</h1>
+    <p class="lede">The binder takes the parser's syntax tree and decides what it <em>means</em>. It looks every name up in the catalog, gives every expression a type, and rejects the statements that make no sense. Every semantic error in DabbaDB is raised here.</p>
+
+    <h2 id="role">Where it sits</h2>
+    <div class="code"><pre>SQL ─▶ parser ─▶ AST ─▶ <strong>Binder</strong> ─▶ BoundStatement ─▶ logical planner ─▶ LogicalPlan
+                          │
+                          └─ CatalogReader (tables looked up by name)
+
+LogicalPlan ─▶ optimizer ─▶ physical planner ─▶ executors</pre></div>
+    <p>The parser records what was written. <code>id</code> is just a name, <code>1</code> is an integer of unknown width, and <code>FROM users</code> may name nothing. Resolving that needs the catalog, and it has to happen before planning for three reasons:</p>
+    <ul>
+      <li>A logical plan is only useful with resolved names. Output schemas, <code>*</code> expansion, type checks and "which side of the join does this column come from" all need them, and so do optimisations like predicate pushdown.</li>
+      <li>Failure stays in one place. Because the binder rejects everything wrong with a statement, the logical planner after it cannot fail and is a plain tree builder.</li>
+      <li>The physical layer already expects resolved input: plan nodes take table references and column ordinals, not strings.</li>
+    </ul>
+    <p>The binder lives in <code>src/planner</code>. Its entry point is one method:</p>
+    <div class="code"><pre>PlanResult&lt;BoundStatement&gt; Binder::bind(const parser::Statement&amp;);</pre></div>
+    <p>It keeps no state between calls, so one <code>Binder</code> can bind any number of statements. In the running server it is reached through <code>planStatement</code>, which binds and then builds the logical plan. <code>Database::run</code> reports a binder failure to the client at the <code>bind</code> stage.</p>
+
+    <h2 id="catalog">Reading the catalog</h2>
+    <p>The only thing the binder asks of the catalog is "give me the table named X". That is a one-method interface, <code>CatalogReader::getTableInfo</code>. In production it is <code>SystemCatalogReader</code>, which also carries the current transaction so lookups take the right locks. Tests use an in-memory fake, so binder tests need no disk, buffer pool or page directory.</p>
+    <p>A lookup is a full scan of <code>dabbadb_tables</code> and <code>dabbadb_columns</code>, so each <code>bind()</code> call caches the result: a table is looked up <strong>once per statement</strong>, however many times the query names it. Only <em>table not found</em> becomes a user error. Any other catalog failure is reported as a <code>Catalog</code> error.</p>
+
+    <h2 id="names">Resolving names</h2>
+    <p>The binder builds a <em>scope</em> as it walks <code>FROM</code> and the joins: one entry per table, under its alias if it has one, else its own name.</p>
+    <ul>
+      <li><strong>Aliases hide table names.</strong> After <code>FROM users u</code>, writing <code>users.id</code> is an error. Qualifiers are case-sensitive, like all names.</li>
+      <li><strong>Duplicates are errors.</strong> Two tables in one <code>FROM</code> with the same name or alias fail with <code>DuplicateAlias</code>. A self-join needs an alias.</li>
+      <li><strong>Ambiguity is never guessed.</strong> An unqualified column that exists in two tables in scope is <code>AmbiguousColumn</code>.</li>
+      <li><strong><code>ON</code> sees only the tables up to its own join.</strong> A condition cannot mention a table joined later.</li>
+      <li><strong><code>*</code> and <code>t.*</code> are expanded</strong> into one select item per column, in table order. An unknown qualifier is <code>TableNotFound</code>.</li>
+      <li><strong>Output names</strong> are the alias if given, else the column's own name, else a generated <code>expr&lt;N&gt;</code>.</li>
+    </ul>
+    <p>A resolved column reference is a <code>ColumnId { relation, ordinal }</code>: which table in <code>FROM</code> and which column of it. It is not a position in some child's output. That is deliberate. A later rewrite can move a predicate anywhere without renumbering anything, and only the physical planner turns ids into positions.</p>
+
+    <h2 id="types">Type checking</h2>
+    <p>Every expression gets a type. The checker groups the six column types into three <em>categories</em>:</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Category</th><th>Types</th></tr></thead>
+      <tbody>
+        <tr><td>Numeric</td><td><code>INT32</code>, <code>INT64</code>, <code>DOUBLE</code></td></tr>
+        <tr><td>Boolean</td><td><code>BOOLEAN</code></td></tr>
+        <tr><td>String</td><td><code>CHAR(n)</code>, <code>VARCHAR(n)</code></td></tr>
+      </tbody>
+    </table></div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Construct</th><th>Rule</th></tr></thead>
+      <tbody>
+        <tr><td>Integer literal</td><td><code>INT32</code> if it fits in 32 bits, else <code>INT64</code>.</td></tr>
+        <tr><td><code>+ - * /</code>, unary <code>-</code></td><td>Numeric operands only. The result is promoted to the wider type.</td></tr>
+        <tr><td><code>AND</code>, <code>OR</code>, <code>NOT</code></td><td><code>BOOLEAN</code> operands only.</td></tr>
+        <tr><td>Comparison</td><td>Both sides in the same category. Numeric types mix freely.</td></tr>
+        <tr><td><code>WHERE</code>, <code>ON</code>, <code>HAVING</code></td><td>Must be <code>BOOLEAN</code>.</td></tr>
+      </tbody>
+    </table></div>
+    <div class="code"><pre><span class="prompt">dabbadb&gt;</span> SELECT * FROM t WHERE name = 5;
+<span class="out">Error (bind): cannot compare VARCHAR and INT32 with '='
+LINE 1: SELECT * FROM t WHERE name = 5;
+                                   ^</span></pre></div>
+
+    <h2 id="storing">Storing values and constant folding</h2>
+    <p>Putting a value into a column (<code>INSERT</code> values and <code>UPDATE ... SET</code>) needs the same category as the column. The binder also refuses conversions the executor would otherwise perform silently and lossily: a <code>DOUBLE</code> into an integer column, and a <em>non-constant</em> <code>INT64</code> into an <code>INT32</code> column. A <em>constant</em> is range-checked instead: an integer must fit the column's range, and a string must fit the width of a <code>CHAR</code> or <code>VARCHAR</code>.</p>
+    <p><code>INSERT ... VALUES</code> may only hold constants, because there is no row for a column to refer to. The binder evaluates them at bind time into exactly the value type the column stores, so <code>VALUES (1 + 2, 'a')</code> reaches the planner as the row <code>(3, 'a')</code>. Constant <code>SET</code> values are folded the same way, and the rest are only type-checked. A row with the wrong number of values is <code>InvalidValue</code>.</p>
+    <p>Plan-time evaluation reports integer overflow and division by zero (integer or floating) as <code>InvalidValue</code>, where the executor would wrap or return infinity. <code>AND</code> and <code>OR</code> short-circuit as they do at run time, so <code>FALSE AND 1/0 = 1</code> is accepted.</p>
+
+    <h2 id="grouping">GROUP BY and aggregates</h2>
+    <p>A query is <em>grouped</em> if it has <code>GROUP BY</code>, <code>HAVING</code> or an aggregate call in a select item. The binder then switches modes. Instead of binding select items and <code>HAVING</code> over base-table columns, it binds them over the output of the aggregate step:</p>
+    <ul>
+      <li>The <code>GROUP BY</code> keys are bound first over the <code>FROM</code> scope. Repeated keys are dropped.</li>
+      <li>A subexpression equal to a key becomes a reference to that key's output column.</li>
+      <li>A call becomes a reference to an aggregate's output column. The aggregates are <code>COUNT</code> (also <code>COUNT(*)</code>), <code>SUM</code>, <code>MIN</code>, <code>MAX</code> and <code>AVG</code>. The same call written twice is computed once. <code>SUM</code> and <code>AVG</code> need a numeric argument.</li>
+      <li>Any other column reference is an error: it must appear in <code>GROUP BY</code> or be inside an aggregate. <code>SELECT *</code> in a grouped query needs every column to be a key.</li>
+    </ul>
+    <p>Any other function name is <code>Unsupported</code>, and an aggregate anywhere outside the select list and <code>HAVING</code> (in <code>WHERE</code>, <code>ON</code>, <code>GROUP BY</code> or <code>UPDATE</code>) is rejected too. Both the keys and the aggregate calls end up as lists on the bound select, and are what the logical planner turns into an <code>Aggregate</code> node.</p>
+
+    <h2 id="output">What it produces</h2>
+    <p>A <code>BoundStatement</code> is the parser's statement with names resolved and expressions typed, but not yet arranged into operators. It is its own type so that only the binder can fail on meaning.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Variant</th><th>Holds</th></tr></thead>
+      <tbody>
+        <tr><td><code>BoundSelect</code></td><td>The <code>FROM</code> table and joins (each with its catalog entry and qualifier), the typed <code>WHERE</code>, the expanded select items, and for a grouped query the keys, aggregates and <code>HAVING</code>.</td></tr>
+        <tr><td><code>BoundInsert</code></td><td>The table and rows already folded and coerced.</td></tr>
+        <tr><td><code>BoundUpdate</code></td><td>The target table, assignments by column ordinal, and the typed <code>WHERE</code>.</td></tr>
+        <tr><td><code>BoundDelete</code></td><td>The target table and the typed <code>WHERE</code>.</td></tr>
+        <tr><td><code>BoundCreateTable</code></td><td>The name and columns. It is validated as a schema and checked against existing tables.</td></tr>
+        <tr><td><code>BoundDropTable</code></td><td>The name and its catalog entry. The entry is empty when <code>IF EXISTS</code> names a missing table.</td></tr>
+      </tbody>
+    </table></div>
+    <p>Transaction statements never reach the binder. <code>Database</code> handles <code>BEGIN</code>, <code>COMMIT</code> and <code>ROLLBACK</code> itself.</p>
+    <p><code>planLogical</code> consumes the bound statement next. The <a href="logical-planner.html">logical planner</a> builds the plan, the <a href="logical-optimizer.html">logical optimiser</a> rewrites it, and the <a href="physical-planner.html">physical planner</a> turns it into something the executors can run.</p>
+
+    <h2 id="errors">Errors</h2>
+    <p>A failure is a <code>PlanError</code> with a kind, a message and the source position of the node it is about. It prints as <code>line:column: message</code> and reaches the client as a <code>bind</code>-stage error, so the prompt can draw a caret under it just as it does for parse errors. The kind name becomes the error's code.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Kind</th><th>Raised when</th></tr></thead>
+      <tbody>
+        <tr><td><code>TableNotFound</code></td><td>A statement names a missing table, or a qualifier such as <code>x.col</code> matches no table or alias in scope.</td></tr>
+        <tr><td><code>TableExists</code></td><td><code>CREATE TABLE</code> of an existing table without <code>IF NOT EXISTS</code>.</td></tr>
+        <tr><td><code>ColumnNotFound</code></td><td>No such column in the tables in scope.</td></tr>
+        <tr><td><code>AmbiguousColumn</code></td><td>An unqualified column exists in more than one table in scope.</td></tr>
+        <tr><td><code>DuplicateAlias</code></td><td>Two tables in one <code>FROM</code> share a name or alias.</td></tr>
+        <tr><td><code>DuplicateColumn</code></td><td>One column is assigned twice in an <code>UPDATE</code>.</td></tr>
+        <tr><td><code>TypeMismatch</code></td><td>Operand or assignment types are incompatible, or a non-key column is used in a grouped query.</td></tr>
+        <tr><td><code>InvalidValue</code></td><td>The right type but a wrong value: out of range, too long, wrong number of values, a non-constant in <code>VALUES</code>, or a constant division by zero.</td></tr>
+        <tr><td><code>InvalidSchema</code></td><td>The column list of <code>CREATE TABLE</code> is not a valid schema.</td></tr>
+        <tr><td><code>Catalog</code></td><td>The catalog itself failed, as opposed to "not found".</td></tr>
+        <tr><td><code>Unsupported</code></td><td>A construct the planner cannot express, such as an unknown function.</td></tr>
+      </tbody>
+    </table></div>
+    <div class="aside"><p>Some checks are about the physical table rather than the query, so they come later, from the physical planner: whether a new table's name is usable as a file name, and whether an output column name fits the schema's limits.</p></div>
+
+    <h2 id="tests">Tests</h2>
+    <p>The tests are in <code>tests/planner</code>, run against an in-memory fake catalog plus one suite against a real system catalog. <code>expression_test</code> covers typing, resolution and folding, <code>select_test</code> covers joins, aliases and ambiguity, and <code>dml_test</code> and <code>ddl_test</code> cover the other statements.</p>
+
+  </main>
+  <aside class="docs-toc" aria-label="In this page">
+    <p class="toc-title">In this page</p>
+    <ul><li><a href="#role">Where it sits</a></li><li><a href="#catalog">Reading the catalog</a></li><li><a href="#names">Resolving names</a></li><li><a href="#types">Type checking</a></li><li><a href="#storing">Storing values and constant folding</a></li><li><a href="#grouping">GROUP BY and aggregates</a></li><li><a href="#output">What it produces</a></li><li><a href="#errors">Errors</a></li><li><a href="#tests">Tests</a></li></ul>
+  </aside>
+</div>
+<footer class="site-footer">
+  <div class="wrap wide"><p>DabbaDB is a learning project and is not production-ready.</p></div>
+</footer>
+<script src="../assets/site.js"></script>
+</body>
+</html>

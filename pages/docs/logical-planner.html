@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Logical Planner | DabbaDB docs</title>
+<meta name="description" content="How DabbaDB arranges a bound statement into a logical plan: the operators, their shapes and why the planner cannot fail.">
+<link rel="icon" type="image/png" href="../assets/favicon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Caveat:wght@600;700&family=JetBrains+Mono:wght@400;600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body class="docs-page">
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap wide">
+    <a class="brand" href="../index.html"><img src="../assets/dabbadb_icon_logo.png" alt="" width="44" height="44">DabbaDB</a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="index.html" aria-current="page">Docs</a>
+      <a href="https://github.com/ashwinhprasad/DabbaDB">GitHub</a>
+    </nav>
+  </div>
+</header>
+<div class="wrap wide docs-layout">
+  <aside class="docs-side">
+    <details class="docs-menu" id="docs-menu" open>
+      <summary>Menu</summary>
+      <nav class="docs-nav" aria-label="Documentation">
+        <ul><li><a href="../index.html">Home</a></li></ul>
+        <h2>Getting started</h2>
+        <ul><li><a href="index.html">Overview</a></li><li><a href="quickstart.html">Quickstart</a></li></ul>
+        <h2>Frontend</h2>
+        <ul>
+          <li><a href="server-and-client.html">Server and client</a></li>
+          <li><a href="parser.html">DabbaDB Parser</a></li>
+          <li><a href="binder.html">DabbaDB Binder</a></li>
+        </ul>
+        <h2>Planning</h2>
+        <ul>
+          <li><a href="logical-planner.html" aria-current="page">Logical Planner</a></li>
+          <li><a href="logical-optimizer.html">Logical Optimiser</a></li>
+          <li><a href="physical-planner.html">Physical Planner</a></li>
+        </ul>
+        <h2>Query Execution</h2>
+        <ul>
+          <li><a href="execution-model.html">Execution Model</a></li>
+        </ul>
+        <h2>Storage</h2>
+        <ul>
+          <li><a href="access-methods.html">Access Methods</a></li>
+          <li><a href="buffer-pool-manager.html">Buffer Pool Manager</a></li>
+          <li><a href="disk-manager.html">Disk Manager</a></li>
+        </ul>
+        <h2>Project</h2>
+        <ul>
+          <li><a href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/running-tests.md">Running tests</a></li>
+          <li><a href="https://github.com/ashwinhprasad/DabbaDB">Source code</a></li>
+        </ul>
+      </nav>
+    </details>
+  </aside>
+  <main id="main" class="doc">
+    <h1>Logical Planner</h1>
+    <p class="lede">The logical planner turns a bound statement into a tree of relational operators. It says <em>what</em> the statement computes: which tables to read, what to filter, join, group and project. It says nothing yet about <em>how</em>.</p>
+
+    <h2 id="role">Where it sits</h2>
+    <div class="code"><pre>BoundStatement ─▶ <strong>planLogical</strong> ─▶ LogicalPlan ─▶ optimiser ─▶ physical planner</pre></div>
+    <p>Two functions in <code>logical_planner.h</code> make up the interface:</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Function</th><th>Does</th></tr></thead>
+      <tbody>
+        <tr><td><code>planLogical(bound)</code></td><td>Arranges a <a href="binder.html">bound statement</a> into a logical plan.</td></tr>
+        <tr><td><code>planStatement(stmt, catalog)</code></td><td>The whole front half: bind the parsed statement, then call <code>planLogical</code>. It does <em>not</em> optimise, so it returns the literal plan.</td></tr>
+      </tbody>
+    </table></div>
+    <p><code>planLogical</code> cannot fail. The binder already rejected everything that can be wrong with a statement, so this stage is a plain tree builder. A <code>std::visit</code> over the six bound statement kinds picks the builder.</p>
+
+    <h2 id="not-yet">What a logical plan leaves out</h2>
+    <p>A logical plan stops short of a physical plan in two deliberate ways.</p>
+    <ul>
+      <li><strong>No positions.</strong> A column is identified by the base-table column it reads, a <code>ColumnId { relation, ordinal }</code>, not by an index into a child's output. When a rewrite moves a predicate to another place in the tree, nothing has to be renumbered. Turning ids into positions is the physical planner's job.</li>
+      <li><strong>No algorithms.</strong> A <code>Join</code> is "these two inputs under this condition", not nested-loop or hash. A <code>Scan</code> is "this table", not "a sequential scan".</li>
+    </ul>
+    <p>Each node owns its children and its expressions, and the tree is immutable once built. Every node also knows its output columns. Each output column records its table qualifier, name, type and, if it is a straight copy of a base-table column, that column's id as <code>source</code>. A computed column such as <code>a + 1</code> has no source. The physical planner and the optimiser both lean on that field.</p>
+
+    <h2 id="nodes">The operators</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Node</th><th>Children</th><th>Meaning</th></tr></thead>
+      <tbody>
+        <tr><td><code>Scan</code></td><td>0</td><td>Every row of one table. Holds the catalog entry and the table's position in <code>FROM</code>.</td></tr>
+        <tr><td><code>Filter</code></td><td>1</td><td>Keeps rows where a <code>BOOLEAN</code> predicate holds. Output is the child's.</td></tr>
+        <tr><td><code>Project</code></td><td>1</td><td>One expression and one name per output column.</td></tr>
+        <tr><td><code>Join</code></td><td>2</td><td><code>Inner</code> with a condition, or <code>Cross</code> with none. Output is the left columns, then the right.</td></tr>
+        <tr><td><code>Aggregate</code></td><td>1</td><td>One output column per group key, then one per aggregate call. With no keys the whole input is one group and exactly one row comes out.</td></tr>
+        <tr><td><code>Distinct</code></td><td>1</td><td>Removes duplicate rows.</td></tr>
+        <tr><td><code>Sort</code></td><td>1</td><td>Orders rows by a list of keys. Not produced yet, because <code>ORDER BY</code> is not parsed.</td></tr>
+        <tr><td><code>Insert</code></td><td>0</td><td>The rows to add, already constant-folded and coerced by the binder.</td></tr>
+        <tr><td><code>Update</code>, <code>Delete</code></td><td>1</td><td>A <code>Scan</code>, optionally under a <code>Filter</code>, whose rows are rewritten or removed. Never a <code>Project</code>, because the rows must stay addressable.</td></tr>
+        <tr><td><code>CreateTable</code>, <code>DropTable</code></td><td>0</td><td>A <code>no_op</code> flag is set when <code>IF [NOT] EXISTS</code> makes the statement do nothing.</td></tr>
+      </tbody>
+    </table></div>
+    <p>An aggregate's output columns need names the user never wrote. A group key that is a plain column keeps its own id and name. Any other key and every aggregate gets a synthetic id with the reserved relation <code>GROUPED_RELATION</code> and a generated name such as <code>key0</code> or <code>agg0</code>. No table has that relation, so such a column can never be mistaken for a base-table one. The binder has already rewritten the select list and <code>HAVING</code> to refer to these columns.</p>
+    <p>Every <code>Insert</code>, <code>Update</code>, <code>Delete</code> and DDL node outputs a single <code>INT64</code> column named <code>affected_rows</code>, so the executor can treat statements and queries alike.</p>
+
+    <h2 id="shapes">The shapes it builds</h2>
+    <div class="code"><pre>SELECT  Distinct?( Project( Filter?[HAVING]( Aggregate?( Filter?[WHERE]( Join( ... Join( Scan, Scan ) ... ) ) ) ) ) )
+UPDATE  Update( Filter?( Scan ) )
+DELETE  Delete( Filter?( Scan ) )
+INSERT  Insert                      CREATE  CreateTable          DROP  DropTable</pre></div>
+    <p>The plan is the literal reading of the SQL:</p>
+    <ul>
+      <li>The <code>WHERE</code> filter sits above <em>all</em> the joins. Moving it down is the optimiser's job.</li>
+      <li><code>FROM a, b, c</code> becomes <code>((a x b) x c)</code>: joins nest to the left, in the order written. <code>JOIN ... ON</code> keeps its condition, and a comma or <code>CROSS JOIN</code> has none.</li>
+      <li>The <code>Aggregate</code> and the <code>HAVING</code> filter appear only for <code>GROUP BY</code>, an aggregate call or <code>HAVING</code>.</li>
+      <li>A <code>SELECT</code> always has a <code>Project</code>, even for <code>SELECT *</code>. Having every query share this one shape is what keeps the rewrite rules simple.</li>
+    </ul>
+
+    <h2 id="example">From AST to logical plan</h2>
+    <p>Here is one statement travelling through the front half of the pipeline. The parser's tree on top records what was written: a table reference is only a name, and a column is only a qualifier and a name. The binder resolves the names against the catalog, and the logical planner then arranges the pieces into operators. The colours show where each piece ends up.</p>
+    <div class="code"><pre>SELECT u.name FROM users u JOIN orders o ON u.id = o.user_id WHERE o.total &gt; 10</pre></div>
+    <figure class="tree-figure stacked">
+    <div class="tree-row">
+      <div class="tree-col"><p class="tree-cap">AST (what the parser wrote)</p><div class="tree"></div></div>
+      <div class="tree-arrow" aria-hidden="true">bind + plan</div>
+      <div class="tree-col"><p class="tree-cap">Logical plan</p><div class="tree"></div></div>
+    </div>
+    <script type="application/json" class="tree-data">[{"k": "SelectStatement", "c": [{"k": "SelectItem", "g": "a", "c": [{"k": "ColumnRef", "d": "u.name", "g": "a"}]}, {"k": "from", "g": "d", "c": [{"k": "TableReference", "d": "users u", "g": "d"}]}, {"k": "JoinClause", "d": "Inner", "g": "c", "c": [{"k": "TableReference", "d": "orders o", "g": "d"}, {"k": "Binary", "d": "=", "g": "c", "c": [{"k": "ColumnRef", "d": "u.id", "g": "c"}, {"k": "ColumnRef", "d": "o.user_id", "g": "c"}]}]}, {"k": "where", "g": "b", "c": [{"k": "Binary", "d": ">", "g": "b", "c": [{"k": "ColumnRef", "d": "o.total", "g": "b"}, {"k": "Literal", "d": "10", "g": "b"}]}]}]}, {"k": "Project", "d": "users.name", "g": "a", "c": [{"k": "Filter", "d": "orders.total > 10", "g": "b", "c": [{"k": "Join", "d": "inner: users.id = orders.user_id", "g": "c", "c": [{"k": "Scan", "d": "users u", "g": "d"}, {"k": "Scan", "d": "orders o", "g": "d"}]}]}]}]</script>
+    <noscript><div class="code"><pre>(project (users.name)
+  (filter (&gt; orders.total 10)
+    (join (= users.id orders.user_id)
+      (scan users u) (scan orders o))))</pre></div></noscript>
+    <figcaption><span class="tree-legend a"></span>select item becomes the top <code>Project</code>. <span class="tree-legend b"></span><code>WHERE</code> becomes a <code>Filter</code> above the join. <span class="tree-legend c"></span>the join and its <code>ON</code> become one <code>Join</code>. <span class="tree-legend d"></span>each table reference becomes a <code>Scan</code>. Column names are now resolved to base-table columns, and the plan is built from the bottom up: scans, joins, filter, project.</figcaption>
+    </figure>
+    <p>A grouped query shows one more step. <code>COUNT(*)</code> appears twice in the SQL, in the select list and in <code>HAVING</code>, but the binder collects it into one aggregate. Both places end up as references to the <code>Aggregate</code>'s output column <code>agg0</code>:</p>
+    <div class="code"><pre>SELECT dept, COUNT(*) FROM emp GROUP BY dept HAVING COUNT(*) &gt; 1</pre></div>
+    <figure class="tree-figure stacked">
+    <div class="tree-row">
+      <div class="tree-col"><p class="tree-cap">AST</p><div class="tree"></div></div>
+      <div class="tree-arrow" aria-hidden="true">bind + plan</div>
+      <div class="tree-col"><p class="tree-cap">Logical plan</p><div class="tree"></div></div>
+    </div>
+    <script type="application/json" class="tree-data">[{"k": "SelectStatement", "c": [{"k": "SelectItem", "g": "a", "c": [{"k": "ColumnRef", "d": "dept", "g": "a"}]}, {"k": "SelectItem", "g": "a", "c": [{"k": "Call", "d": "COUNT(*)", "g": "c"}]}, {"k": "from", "g": "d", "c": [{"k": "TableReference", "d": "emp", "g": "d"}]}, {"k": "group_by", "g": "c", "c": [{"k": "ColumnRef", "d": "dept", "g": "c"}]}, {"k": "having", "g": "b", "c": [{"k": "Binary", "d": ">", "g": "b", "c": [{"k": "Call", "d": "COUNT(*)", "g": "c"}, {"k": "Literal", "d": "1", "g": "b"}]}]}]}, {"k": "Project", "d": ["emp.dept", "agg0 AS expr2"], "g": "a", "c": [{"k": "Filter", "d": "agg0 > 1", "g": "b", "c": [{"k": "Aggregate", "d": ["keys: emp.dept", "aggs: count(*)"], "g": "c", "c": [{"k": "Scan", "d": "emp", "g": "d"}]}]}]}]</script>
+    <noscript><div class="code"><pre>(project (emp.dept (as agg0 expr2))
+  (filter (&gt; agg0 1)
+    (aggregate (keys emp.dept) (aggs (count *))
+      (scan emp))))</pre></div></noscript>
+    <figcaption><span class="tree-legend c"></span>the key and the one <code>COUNT(*)</code> (written twice, computed once) become the <code>Aggregate</code>. <span class="tree-legend b"></span><code>HAVING</code> becomes a <code>Filter</code> <em>above</em> it, reading <code>agg0</code>, the aggregate's output column. The select list reads the same output columns.</figcaption>
+    </figure>
+
+    <h2 id="expressions">Expressions</h2>
+    <p>Plan nodes carry <code>LogicalExpr</code> trees, which are not the parser's expressions. Each node is typed, and each column reference is resolved to a <code>ColumnId</code>. There are four kinds: literal, column reference, unary and binary. Aggregate calls are not expressions: they live in the <code>Aggregate</code> node, and the rest of the query refers to their results by column.</p>
+    <p>The same header provides the helpers the optimiser uses: <code>collectColumns</code> to find the ids an expression reads, <code>splitConjuncts</code> to cut a predicate on its top-level <code>AND</code>s, and <code>conjoin</code> to glue pieces back together.</p>
+
+    <h2 id="printing">Reading a plan</h2>
+    <p><code>toString(plan)</code> prints a plan as an S-expression. It is used in logs and in tests, where a whole tree is checked with one string compare. A project item is printed bare when its name is the column's own, and as <code>(as expr name)</code> otherwise.</p>
+    <div class="code"><pre>SELECT id FROM users WHERE id &gt; 1
+  (project (users.id) (filter (&gt; users.id 1) (scan users)))
+
+SELECT a.id AS x FROM users a CROSS JOIN users b
+  (project ((as a.id x)) (cross-join (scan users a) (scan users b)))
+
+SELECT dept, COUNT(*) FROM emp GROUP BY dept
+  (project (emp.dept (as agg0 expr2))
+    (aggregate (keys emp.dept) (aggs (count *)) (scan emp)))
+
+DELETE FROM users WHERE id = 1
+  (delete users (filter (= users.id 1) (scan users)))</pre></div>
+    <p>The next stage is the <a href="logical-optimizer.html">logical optimiser</a>.</p>
+
+    <h2 id="tests">Tests</h2>
+    <p>The tests are in <code>tests/planner</code>: <code>select_test</code> for shapes, joins and aliases, <code>dml_test</code> for insert, update and delete, <code>ddl_test</code> for create and drop, and <code>expression_test</code> for typing and folding. They plan SQL against an in-memory fake catalog and compare the printed plan.</p>
+    <script src="../assets/rough.js"></script>
+    <script src="../assets/tree.js"></script>
+
+  </main>
+  <aside class="docs-toc" aria-label="In this page">
+    <p class="toc-title">In this page</p>
+    <ul><li><a href="#role">Where it sits</a></li><li><a href="#not-yet">What a logical plan leaves out</a></li><li><a href="#nodes">The operators</a></li><li><a href="#shapes">The shapes it builds</a></li><li><a href="#example">From AST to logical plan</a></li><li><a href="#expressions">Expressions</a></li><li><a href="#printing">Reading a plan</a></li><li><a href="#tests">Tests</a></li></ul>
+  </aside>
+</div>
+<footer class="site-footer">
+  <div class="wrap wide"><p>DabbaDB is a learning project and is not production-ready.</p></div>
+</footer>
+<script src="../assets/site.js"></script>
+</body>
+</html>

@@ -294,3 +294,14 @@ section { margin-top: 4rem; }
 
 .stepper-figure.static { background: transparent; border: 0; padding: 0; margin: 1.2rem 0 1.6rem; }
 .stepper-figure.static figcaption { margin-top: .6rem; color: var(--ink-soft); font-size: 1rem; max-width: var(--measure); }
+
+/* the map of DabbaDB (static scene with links) */
+.map-link { cursor: pointer; }
+.map-link:hover { opacity: .8; }
+.map-link:hover path { stroke: var(--stamp); }
+.map-link:focus-visible { outline: 3px solid var(--pencil); outline-offset: 2px; }
+.tree-legend.e { background: #e2d6ea; } .tree-legend.f { background: #f3e4b8; }
+.map-figure { max-width: none; }
+.map-figure .stepper-stage { overflow-x: auto; }
+details.map-list { margin: 1rem 0 1.5rem; max-width: 46rem; }
+details.map-list summary { cursor: pointer; font-weight: 700; padding: .3rem 0; }

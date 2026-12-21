@@ -22,7 +22,7 @@
   var STAMP = T.token('--stamp', '#b5412f');
   var HAND = T.token('--hand', 'Caveat, cursive');
   var MONO = T.token('--mono', 'monospace');
-  var FILL = { a: T.token('--kraft-soft', '#e9d6b8'), b: '#cfdde8', c: '#f0cdc4', d: '#d3e0c4', x: '#d9d0b8' };
+  var FILL = { a: T.token('--kraft-soft', '#e9d6b8'), b: '#cfdde8', c: '#f0cdc4', d: '#d3e0c4', x: '#d9d0b8', e: '#e2d6ea', f: '#f3e4b8' };
 
   function el(name, attrs) {
     var e = document.createElementNS(NS, name);
@@ -70,44 +70,58 @@
     data.items.forEach(function (it) {
       var s = state[it.id];
       if (s.hide) return;
+      var host = svg;
+      if (s.href) {
+        host = el('a', { href: s.href, 'class': 'map-link' });
+        if (s.ext) { host.setAttribute('target', '_blank'); host.setAttribute('rel', 'noopener'); }
+        var tip = el('title', {});
+        tip.textContent = s.title || s.k || s.text || s.href;
+        host.appendChild(tip);
+        svg.appendChild(host);
+      }
       if (s.type === 'box') {
         var opts = { stroke: INK, strokeWidth: s.dash ? 1.4 : 1.8, roughness: 1.2, bowing: 1, seed: hash(s.id) };
         if (s.dash) opts.strokeLineDash = [7, 6];
         if (s.g && s.g !== 'none') { opts.fill = FILL[s.g]; opts.fillStyle = 'solid'; }
         else if (!s.dash && s.g !== 'none') { opts.fill = PAPER; opts.fillStyle = 'solid'; }
-        svg.appendChild(rc.rectangle(s.x, s.y, s.w, s.h, opts));
+        host.appendChild(rc.rectangle(s.x, s.y, s.w, s.h, opts));
         var body = lines(s.d);
-        var size = s.kf || 19;
+        var size = s.kf || 19, mono = s.fs || 12;
         var cx = s.x + s.w / 2;
         if (s.k != null) {
           var ky = (body.length || s.top) ? s.y + size * 0.95 + 3 : s.y + s.h / 2 + size * 0.3;
           var k = el('text', { x: s.left ? s.x + 8 : cx, y: ky, 'text-anchor': s.left ? 'start' : 'middle',
             'font-family': HAND, 'font-size': size, 'font-weight': 700, fill: INK });
           k.textContent = s.k;
-          svg.appendChild(k);
+          host.appendChild(k);
+        }
+        if (s.ext) {
+          var ex = el('text', { x: s.x + s.w - 6, y: s.y + 14, 'text-anchor': 'end', 'font-family': HAND, 'font-size': 15, 'font-weight': 700, fill: STAMP });
+          ex.textContent = '\u2197';
+          host.appendChild(ex);
         }
         body.forEach(function (line, n) {
-          var ty = s.k == null ? s.y + s.h / 2 + 4 + (n - (body.length - 1) / 2) * 15 : s.y + size + 5 + (n + 1) * 15;
+          var ty = s.k == null ? s.y + s.h / 2 + 4 + (n - (body.length - 1) / 2) * (mono + 3) : s.y + size + 5 + (n + 1) * (mono + 3);
           var t = el('text', { x: s.left ? s.x + 8 : cx, y: ty, 'text-anchor': s.left ? 'start' : 'middle',
-            'font-family': MONO, 'font-size': 12, fill: INK });
+            'font-family': MONO, 'font-size': mono, fill: INK });
           t.textContent = line;
-          svg.appendChild(t);
+          host.appendChild(t);
         });
       } else if (s.type === 'text') {
         var tx = el('text', { x: s.x, y: s.y, 'text-anchor': s.anchor || 'start',
           'font-family': s.mono ? MONO : HAND, 'font-size': s.size || 18,
           'font-weight': s.mono ? 400 : 700, fill: s.color === 'stamp' ? STAMP : INK });
         tx.textContent = s.text;
-        svg.appendChild(tx);
+        host.appendChild(tx);
       } else if (s.type === 'arrow') {
         var col = s.color === 'stamp' ? STAMP : INK;
         var ropts = { stroke: col, strokeWidth: 1.8, roughness: 1.1, seed: hash(s.id) };
         if (s.dash) ropts.strokeLineDash = [6, 5];
-        svg.appendChild(rc.line(s.x1, s.y1, s.x2, s.y2, ropts));
+        host.appendChild(rc.line(s.x1, s.y1, s.x2, s.y2, ropts));
         if (s.nohead) { if (s.label) { /* label below */ } } else {
         var ang = Math.atan2(s.y2 - s.y1, s.x2 - s.x1), len = 11, spread = 0.45;
         [ang + Math.PI - spread, ang + Math.PI + spread].forEach(function (a, n) {
-          svg.appendChild(rc.line(s.x2, s.y2, s.x2 + len * Math.cos(a), s.y2 + len * Math.sin(a),
+          host.appendChild(rc.line(s.x2, s.y2, s.x2 + len * Math.cos(a), s.y2 + len * Math.sin(a),
             { stroke: col, strokeWidth: 1.8, roughness: 0.8, seed: hash(s.id) + n }));
         });
         }
@@ -115,7 +129,26 @@
           var lb = el('text', { x: s.lx != null ? s.lx : (s.x1 + s.x2) / 2, y: s.ly != null ? s.ly : (s.y1 + s.y2) / 2 - 6,
             'text-anchor': s.anchor || 'middle', 'font-family': HAND, 'font-size': 17, 'font-weight': 700, fill: col });
           lb.textContent = s.label;
-          svg.appendChild(lb);
+          host.appendChild(lb);
+        }
+      } else if (s.type === 'poly') {
+        var pc = s.color === 'stamp' ? STAMP : INK;
+        var popts = { stroke: pc, strokeWidth: 1.8, roughness: 1.0, seed: hash(s.id) };
+        if (s.dash) popts.strokeLineDash = [6, 5];
+        host.appendChild(rc.linearPath(s.pts, popts));
+        if (s.head !== false) {
+          var p1 = s.pts[s.pts.length - 2], p2 = s.pts[s.pts.length - 1];
+          var pang = Math.atan2(p2[1] - p1[1], p2[0] - p1[0]);
+          [pang + Math.PI - 0.45, pang + Math.PI + 0.45].forEach(function (a2, n2) {
+            host.appendChild(rc.line(p2[0], p2[1], p2[0] + 11 * Math.cos(a2), p2[1] + 11 * Math.sin(a2),
+              { stroke: pc, strokeWidth: 1.8, roughness: 0.8, seed: hash(s.id) + n2 }));
+          });
+        }
+        if (s.label) {
+          var pl = el('text', { x: s.lx, y: s.ly, 'text-anchor': s.anchor || 'start', 'font-family': HAND,
+            'font-size': s.size || 16, 'font-weight': 700, fill: pc });
+          pl.textContent = s.label;
+          host.appendChild(pl);
         }
       }
     });

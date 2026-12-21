@@ -93,7 +93,10 @@ let disposePage = null;
 
 function route() {
   const hash = location.hash.replace(/^#\/?/, '');
-  const [name, queryString] = hash.split('?');
+  const [path, queryString] = hash.split('?');
+  const [name, ...rest] = path.split('/');
+  let sub = '';
+  try { sub = decodeURIComponent(rest.join('/')); } catch (e) { /* malformed: ignore */ }
   const page = pages[name] ? name : 'query';
   const params = new URLSearchParams(queryString || '');
 
@@ -104,7 +107,7 @@ function route() {
   connection.listeners.length = 0;
   const view = document.getElementById('view');
   view.replaceChildren();
-  disposePage = pages[page](view, params) || null;
+  disposePage = pages[page](view, params, sub) || null;
 }
 
 /* ── shared: tables of data ──────────────────────────────── */
@@ -296,22 +299,54 @@ function renderQuery(root, params) {
 }
 
 /* ── Catalog page ────────────────────────────────────────── */
+// #/catalog          a grid of the user's tables
+// #/catalog/<table>  one table: its columns, a CREATE TABLE statement and shortcuts
 
-function renderCatalog(root) {
+const TYPE_KINDS = {
+  INT32: ['number', '#'], INT64: ['number', '#'], DOUBLE: ['number', '1.5'],
+  VARCHAR: ['text', 'Aa'], CHAR: ['text', 'Aa'], BOOLEAN: ['bool', '✓'],
+};
+
+function typeKind(column) { return TYPE_KINDS[column.type] || ['other', '?']; }
+
+function typeChip(column) {
+  const [kind, glyph] = typeKind(column);
+  return h('span', { class: 'type-chip ' + kind, title: column.type_text }, h('span', { class: 'glyph' }, glyph), column.type_text);
+}
+
+// The type as the SQL parser spells it, so the generated statement can be pasted back.
+function sqlType(column) {
+  if (column.type === 'INT32') return 'INT';
+  if (column.type === 'INT64') return 'BIGINT';
+  return column.type_text;
+}
+
+function createStatement(table) {
+  return 'CREATE TABLE ' + table.name + ' (\n' +
+    table.columns.map((c) => '  ' + c.name + ' ' + sqlType(c)).join(',\n') + '\n);';
+}
+
+function queryLink(sql, run) {
+  return '#/query?' + (run ? 'run=1&' : '') + 'sql=' + encodeURIComponent(sql);
+}
+
+function copyButton(label, text) {
+  const button = h('button', { class: 'button' }, label);
+  button.addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(text); button.textContent = 'Copied ✓'; }
+    catch (e) { button.textContent = 'Copy failed'; }
+    setTimeout(() => { button.textContent = label; }, 1400);
+  });
+  return button;
+}
+
+function renderCatalog(root, params, selected) {
   let catalog = null;
   let error = null;
-  let tab = 'tables';
-  const expanded = new Set();
+  let filter = '';
   const content = h('div', null);
-
-  const tabs = [['tables', 'Tables'], ['dabbadb_tables', 'dabbadb_tables'], ['dabbadb_columns', 'dabbadb_columns']];
-  const seg = h('div', { class: 'seg', role: 'tablist' }, tabs.map(([id, label]) =>
-    h('button', { 'data-tab': id, role: 'tab', onclick: () => { tab = id; draw(); } }, label)));
-  const refreshButton = h('button', { onclick: load }, '↻ Refresh');
-
-  root.append(
-    h('div', { class: 'page-head' }, h('h1', null, 'System catalog'), seg, h('span', { class: 'spacer' }), refreshButton),
-    content);
+  const refreshButton = h('button', { onclick: load, title: 'Reload the catalog' }, '↻ Refresh');
+  root.append(content);
 
   async function load() {
     refreshButton.disabled = true;
@@ -326,78 +361,127 @@ function renderCatalog(root) {
     draw();
   }
 
-  function browseLink(name) {
-    return h('a', { class: 'button', href: '#/query?run=1&sql=' + encodeURIComponent('SELECT * FROM ' + name + ';') }, 'Browse rows');
+  function matches(table) {
+    const needle = filter.trim().toLowerCase();
+    return !needle || table.name.toLowerCase().includes(needle) ||
+      table.columns.some((c) => c.name.toLowerCase().includes(needle));
   }
 
-  function columnsTable(columns) {
-    return dataTable(
-      [{ name: 'ordinal' }, { name: 'column' }, { name: 'type' }, { name: 'length' }],
-      columns.map((c) => [String(c.ordinal), c.name, c.type, c.length ? String(c.length) : '–']),
-      { plainHeaders: true });
+  function searchBox(onInput, placeholder) {
+    const input = h('input', { type: 'search', class: 'search', placeholder, value: filter, 'aria-label': placeholder });
+    input.addEventListener('input', () => { filter = input.value; onInput(); });
+    return input;
   }
 
-  function tablesTab() {
-    const all = [
-      ...catalog.system_tables.map((t) => ({ ...t, system: true })),
-      ...catalog.tables.map((t) => ({ ...t, system: false })),
-    ];
-    const rows = [];
-    for (const t of all) {
-      const open = expanded.has(t.name);
-      rows.push(h('tr', null,
-        h('td', { class: 'plain' }, h('button', { class: 'caret-btn', 'aria-label': (open ? 'Hide' : 'Show') + ' columns of ' + t.name,
-          onclick: () => { open ? expanded.delete(t.name) : expanded.add(t.name); draw(); } }, open ? '▾' : '▸')),
-        h('td', { class: 'num' }, String(t.table_id)),
-        h('td', null, t.name, ' ', t.system ? h('span', { class: 'badge system' }, 'system') : null),
-        h('td', null, t.file_name),
-        h('td', { class: 'num' }, String(t.columns.length)),
-        h('td', { class: 'plain' }, t.system ? null : browseLink(t.name))));
-      if (open) {
-        rows.push(h('tr', { class: 'sub' }, h('td', { colspan: 6 }, h('div', { class: 'inner' }, columnsTable(t.columns)))));
+  /* — the grid of tables — */
+
+  function tableCard(table) {
+    const shown = table.columns.slice(0, 4);
+    const more = table.columns.length - shown.length;
+    return h('a', { class: 'table-card', href: '#/catalog/' + encodeURIComponent(table.name) },
+      h('div', { class: 'tc-top' }, h('span', { class: 'tc-icon' }, '▦'), h('span', { class: 'tc-name' }, table.name)),
+      h('div', { class: 'tc-cols' }, shown.map((c) => h('span', { class: 'col-pill ' + typeKind(c)[0], title: c.type_text }, c.name)),
+        more > 0 ? h('span', { class: 'col-pill more' }, '+' + more) : null),
+      h('div', { class: 'tc-foot' }, h('span', null, plural(table.columns.length, 'column')), h('span', { class: 'tc-open' }, 'Open →')));
+  }
+
+  function gridView() {
+    const grid = h('div', { class: 'card-grid' });
+    const count = h('span', { class: 'dim small' });
+    function fill() {
+      const visible = catalog.tables.filter(matches);
+      count.textContent = filter ? visible.length + ' of ' + catalog.tables.length : plural(catalog.tables.length, 'table');
+      grid.replaceChildren(...visible.map(tableCard));
+      if (catalog.tables.length && !visible.length) {
+        grid.replaceChildren(h('div', { class: 'empty wide' }, 'Nothing matches “' + filter + '”.'));
       }
     }
-    const head = h('tr', null, ['', 'table_id', 'table_name', 'file_name', 'columns', ''].map((label, i) =>
-      h('th', { class: 'plain' + (i === 1 || i === 4 ? ' num' : '') }, label)));
-    return h('div', { class: 'card' },
-      h('div', { class: 'card-head' }, h('h2', null, plural(catalog.tables.length, 'table')),
-        h('span', { class: 'dim small' }, '+ ' + catalog.system_tables.length + ' system tables, which hold the catalog itself')),
-      catalog.tables.length === 0 ? h('div', { class: 'empty' }, 'No tables yet. Create one on the ', h('a', { href: '#/query' }, 'Query page'), '.') : null,
-      h('div', { class: 'table-wrap' }, h('table', { class: 'data' }, h('thead', null, head), h('tbody', null, rows))));
+    fill();
+    if (!catalog.tables.length) {
+      return h('div', null,
+        h('div', { class: 'page-head' }, h('h1', null, 'Tables'), h('span', { class: 'spacer' }), refreshButton),
+        h('div', { class: 'card hero-empty' },
+          h('div', { class: 'big' }, '▦'),
+          h('h2', null, 'No tables yet'),
+          h('p', { class: 'dim' }, 'Tables you create show up here, with their columns and types.'),
+          h('a', { class: 'button primary', href: queryLink('CREATE TABLE people (id INT, name VARCHAR(20));') }, 'Create your first table')));
+    }
+    return h('div', null,
+      h('div', { class: 'page-head' }, h('h1', null, 'Tables'), count, h('span', { class: 'spacer' }),
+        searchBox(fill, 'Search tables or columns…'), refreshButton),
+      grid);
   }
 
-  // The two catalog tables as the catalog stores them: dabbadb_tables has a row per table,
-  // dabbadb_columns a row per column. The rows are rebuilt from the same listing.
-  function systemTab(name) {
-    const definition = catalog.system_tables.find((t) => t.name === name);
-    const columns = definition.columns.map((c) => ({ name: c.name, type_text: c.type_text, numeric: c.type !== 'VARCHAR' && c.type !== 'CHAR' }));
-    let rows;
-    if (name === 'dabbadb_tables') {
-      rows = catalog.tables.map((t) => [String(t.table_id), t.name, t.file_name]);
-    } else {
-      rows = catalog.tables.flatMap((t) => t.columns.map((c) => [String(t.table_id), c.name, c.type, String(c.length), String(c.ordinal)]));
+  /* — one table — */
+
+  function railList(current) {
+    const list = h('nav', { class: 'rail-list', 'aria-label': 'Tables' });
+    function fill() {
+      const visible = catalog.tables.filter(matches);
+      list.replaceChildren(...visible.map((t) =>
+        h('a', { class: 'rail-item' + (t.name === current ? ' active' : ''), href: '#/catalog/' + encodeURIComponent(t.name) },
+          h('span', { class: 'rail-name' }, t.name), h('span', { class: 'rail-n' }, String(t.columns.length)))));
+      if (!visible.length) list.replaceChildren(h('div', { class: 'dim small rail-empty' }, 'No match'));
     }
-    return h('div', { class: 'card' },
-      h('div', { class: 'card-head' }, h('h2', { class: 'mono' }, name),
-        h('span', { class: 'badge system' }, 'system'),
-        h('span', { class: 'dim small' }, 'table_id ' + definition.table_id + ' · file "' + definition.file_name + '"')),
-      h('div', { class: 'schema-line' }, name + ' (' + definition.columns.map((c) => c.name + ' ' + c.type_text).join(', ') + ')'),
-      rows.length ? dataTable(columns, rows, { hideTypes: false }) : h('div', { class: 'empty' }, 'No rows: nothing is registered yet.'),
-      h('div', { class: 'table-foot' }, plural(rows.length, 'row') +
-        (name === 'dabbadb_columns' ? ' · column_type is shown by name; the catalog stores it as a number.' : '')));
+    fill();
+    return h('aside', { class: 'rail' },
+      h('a', { class: 'back', href: '#/catalog' }, '← All tables'),
+      searchBox(fill, 'Filter…'),
+      list);
+  }
+
+  function detailView(table) {
+    const maxLength = Math.max(1, ...table.columns.map((c) => c.length || 0));
+    const ddl = createStatement(table);
+    const names = table.columns.map((c) => c.name).join(', ');
+
+    const rows = table.columns.map((c) => h('div', { class: 'col-row' },
+      h('span', { class: 'col-ord' }, String(c.ordinal + 1)),
+      h('span', { class: 'col-name' }, c.name),
+      typeChip(c),
+      c.length
+        ? h('span', { class: 'col-len', title: 'Maximum length: ' + c.length },
+            h('span', { class: 'bar' }, h('span', { style: 'width:' + Math.max(6, Math.round(100 * c.length / maxLength)) + '%' })), c.length + ' chars')
+        : h('span', { class: 'col-len dim' }, c.type === 'DOUBLE' || c.type === 'BOOLEAN' ? 'fixed size' : '')));
+
+    return h('div', { class: 'detail-layout' },
+      railList(table.name),
+      h('section', { class: 'detail' },
+        h('div', { class: 'crumbs' }, h('a', { href: '#/catalog' }, 'Catalog'), ' / ', h('strong', null, table.name)),
+        h('div', { class: 'detail-head' },
+          h('div', null,
+            h('h1', { class: 'mono' }, table.name),
+            h('div', { class: 'facts dim small' },
+              h('span', null, plural(table.columns.length, 'column')),
+              h('span', null, 'id ' + table.table_id),
+              h('span', null, 'file ', h('code', null, table.file_name)))),
+          h('span', { class: 'spacer' }),
+          h('a', { class: 'button primary', href: queryLink('SELECT * FROM ' + table.name + ';', true) }, '▶ Browse rows'),
+          h('a', { class: 'button', href: queryLink('INSERT INTO ' + table.name + ' (' + names + ')\nVALUES (' + table.columns.map((c) => typeKind(c)[0] === 'text' ? "''" : typeKind(c)[0] === 'bool' ? 'FALSE' : '0').join(', ') + ');') }, '+ Insert row'),
+          refreshButton),
+        h('div', { class: 'card' },
+          h('div', { class: 'card-head' }, h('h2', null, 'Columns')),
+          h('div', { class: 'col-list' }, rows)),
+        h('div', { class: 'card' },
+          h('div', { class: 'card-head' }, h('h2', null, 'Definition'), h('span', { class: 'spacer' }),
+            copyButton('Copy SQL', ddl)),
+          h('pre', { class: 'ddl' }, ddl))));
   }
 
   function draw() {
-    seg.querySelectorAll('button').forEach((b) => {
-      b.classList.toggle('active', b.dataset.tab === tab);
-      b.setAttribute('aria-selected', String(b.dataset.tab === tab));
-    });
     if (error) {
-      content.replaceChildren(h('div', { class: 'card' }, h('div', { class: 'error-panel' }, h('div', { class: 'title' }, 'Cannot read the catalog'), h('div', null, error))));
+      content.replaceChildren(h('div', { class: 'page-head' }, h('h1', null, 'Tables'), h('span', { class: 'spacer' }), refreshButton),
+        h('div', { class: 'card' }, h('div', { class: 'error-panel' }, h('div', { class: 'title' }, 'Cannot read the catalog'), h('div', null, error))));
     } else if (!catalog) {
       content.replaceChildren(h('div', { class: 'empty' }, 'Loading…'));
+    } else if (selected) {
+      const table = catalog.tables.find((t) => t.name === selected);
+      content.replaceChildren(table ? detailView(table) : h('div', { class: 'card hero-empty' },
+        h('div', { class: 'big' }, '?'), h('h2', null, 'No table named “' + selected + '”'),
+        h('p', { class: 'dim' }, 'It may have been dropped, or never existed.'),
+        h('a', { class: 'button primary', href: '#/catalog' }, '← All tables')));
     } else {
-      content.replaceChildren(tab === 'tables' ? tablesTab() : systemTab(tab));
+      content.replaceChildren(gridView());
     }
   }
 

@@ -13,36 +13,6 @@ services:
     tty: true
     command: /bin/bash
 
-  # ── Optional web playground ─────────────────────────────────────────────────
-  # Not started by a plain `docker compose up`. Start with:
-  #   docker compose --profile playground up --build
-  playground-backend:
-    profiles: ["playground"]
-    build:
-      context: .
-      dockerfile: docker/playground-backend.Dockerfile
-    environment:
-      PLAYGROUND_DATA_DIR: /data
-    volumes:
-      - playground-data:/data     # the playground's database files
-    ports:
-      - "8080:8080"
-
-  playground-frontend:
-    profiles: ["playground"]
-    build:
-      context: ./playground/frontend
-      dockerfile: ../../docker/playground-frontend.Dockerfile
-    environment:
-      BACKEND_URL: http://playground-backend:8080
-    volumes:
-      - ./playground/frontend:/app                      # source, for hot reload
-      - playground-node-modules:/app/node_modules       # keeps deps off the host
-    ports:
-      - "5173:5173"
-    depends_on:
-      - playground-backend
-
 volumes:
   build-cache:
   playground-data:

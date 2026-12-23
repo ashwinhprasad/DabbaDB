@@ -7,7 +7,7 @@
 # `web_core` is everything but main(), so tests can reach the API and the routes.
 
 # The UI's files, as URL paths under /.
-set(WEB_ASSET_FILES index.html app.css app.js)
+set(WEB_ASSET_FILES index.html app.css complete.js app.js)
 
 set(WEB_ASSETS_CPP ${CMAKE_CURRENT_BINARY_DIR}/embedded_assets.cpp)
 set(WEB_ASSET_DEPENDS "")

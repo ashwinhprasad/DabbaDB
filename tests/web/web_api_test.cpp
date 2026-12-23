@@ -274,6 +274,11 @@ TEST_F(WebApiTest, RoutesServeTheApiAndTheUi) {
         EXPECT_NE(script->get_header_value("Content-Type").find("javascript"), std::string::npos);
         EXPECT_NE(script->body.find("renderCatalog"), std::string::npos);
 
+        auto completer = http_client.Get("/complete.js");
+        ASSERT_TRUE(completer);
+        EXPECT_EQ(completer->status, 200);
+        EXPECT_NE(completer->body.find("attachAutocomplete"), std::string::npos);
+
         auto css = http_client.Get("/app.css");
         ASSERT_TRUE(css);
         EXPECT_EQ(css->status, 200);

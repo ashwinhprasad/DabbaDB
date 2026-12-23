@@ -57,6 +57,10 @@
           <li><a href="system-catalog.html">System Catalog</a></li>
           <li><a href="transactions.html">Transactions</a></li>
         </ul>
+        <h2>Developer</h2>
+        <ul>
+          <li><a href="setup.html">Setup</a></li>
+        </ul>
         <h2>Project</h2>
         <ul>
           <li><a href="roadmap.html">Roadmap</a></li>
@@ -71,7 +75,7 @@
     <p class="lede">DabbaDB is a SQL database written in C++ from scratch. It is built as a stack of small layers, and each layer has its own write-up.</p>
 
     <h2 id="start">Start here</h2>
-    <p>The <a href="quickstart.html">quickstart</a> builds DabbaDB from source with Docker and runs your first query. It takes a Docker install and a few commands.</p>
+    <p>The <a href="quickstart.html">quickstart</a> runs DabbaDB from a ready-made Docker image and runs your first query. To build it from source, see <a href="setup.html">setup</a>.</p>
 
     <h2 id="layers">How the layers fit together</h2>
     <p>This is the map of DabbaDB. A SQL statement enters at the top, passes through the front end and the planners, is run by the executors, and reaches the data on disk. The solid arrows show who calls whom. <strong>Click any box or chip to open the page that explains it.</strong> Results and errors travel back up the same path.</p>

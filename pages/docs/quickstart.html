@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Quickstart | DabbaDB docs</title>
-<meta name="description" content="Build DabbaDB from source with Docker and run your first SQL statement.">
+<meta name="description" content="Run DabbaDB with a small script and a ready-made Docker image, and run your first SQL statement.">
 <link rel="icon" type="image/png" href="../assets/favicon.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -57,6 +57,10 @@
           <li><a href="system-catalog.html">System Catalog</a></li>
           <li><a href="transactions.html">Transactions</a></li>
         </ul>
+        <h2>Developer</h2>
+        <ul>
+          <li><a href="setup.html">Setup</a></li>
+        </ul>
         <h2>Project</h2>
         <ul>
           <li><a href="roadmap.html">Roadmap</a></li>
@@ -68,43 +72,51 @@
   </aside>
   <main id="main" class="doc">
     <h1>Quickstart</h1>
-    <p class="lede">Build DabbaDB from source and run your first query. Building from source is the only way to run it for now.</p>
+    <p class="lede">Run DabbaDB with one small script and a ready-made Docker image. There is nothing to compile.</p>
 
     <h2 id="before">Before you start</h2>
-    <p>You need <a href="https://docs.docker.com/get-docker/">Docker</a> and <a href="https://docs.docker.com/compose/install/">Docker Compose</a>. Everything else, including the compiler, Conan, CMake and Ninja, lives in the dev container.</p>
-    <p>Get the code first:</p>
-    <div class="code"><pre>git clone https://github.com/ashwinhprasad/DabbaDB.git
-cd DabbaDB</pre></div>
+    <p>You need <a href="https://docs.docker.com/get-docker/">Docker</a> on an x86-64 machine or a Mac, and ports <code>7878</code> and <code>8080</code> free.</p>
+    <ul>
+      <li><strong>Linux:</strong> Docker Engine is enough.</li>
+      <li><strong>macOS:</strong> Docker Desktop 4.34 or later, with host networking turned on as described for Windows below. The image is built for x86-64, so a Mac with Apple silicon runs it through emulation.</li>
+      <li><strong>Windows:</strong> Docker Desktop 4.34 or later. Sign in, then turn on <a href="https://docs.docker.com/engine/network/drivers/host/#docker-desktop">host networking</a> under <em>Settings &gt; Resources &gt; Network &gt; Enable host networking</em> and apply.</li>
+    </ul>
 
     <ol class="steps">
       <li>
-        <h2 id="dev-container">Start the dev container</h2>
-        <p>From the repository root, start the container and open a shell in it. Run every command below inside this shell unless it says otherwise.</p>
-        <div class="code"><pre>docker compose up -d
-docker compose exec dev bash</pre></div>
-      </li>
-      <li>
-        <h2 id="build">Build</h2>
-        <p>Install the dependencies, configure, and compile. The first build takes a while. Build output is kept in the <code>build-cache</code> Docker volume, so later builds only recompile what changed.</p>
-        <div class="code"><pre># Install dependencies
-conan install . --output-folder=build --build=missing -s build_type=Debug
-
-# Configure
-cmake -B build -DCMAKE_TOOLCHAIN_FILE=build/conan_toolchain.cmake -DCMAKE_BUILD_TYPE=Debug -G Ninja
-
-# Build
-cmake --build build</pre></div>
+        <h2 id="download">Download the script</h2>
+        <p>Get the one for your system from the <a href="https://github.com/ashwinhprasad/DabbaDB/releases">releases page</a> and open a terminal in the folder you saved it in.</p>
+        <ul>
+          <li><strong>Linux and macOS:</strong> <a href="https://github.com/ashwinhprasad/DabbaDB/releases/download/artifacts/DabbaDB.sh">DabbaDB.sh</a></li>
+          <li><strong>Windows:</strong> <a href="https://github.com/ashwinhprasad/DabbaDB/releases/download/artifacts/DabbaDB.ps1">DabbaDB.ps1</a></li>
+        </ul>
+        <p>Windows blocks downloaded scripts by default, so the commands below run it with <code>-ExecutionPolicy Bypass</code>, which applies to that one run.</p>
       </li>
       <li>
         <h2 id="server">Start the server</h2>
-        <p>The server keeps its data in <code>./dabbadb-data</code> and runs until you press Ctrl-C.</p>
-        <div class="code"><pre>./build/dabbadb serve --port 7878</pre></div>
+        <p><strong>Linux and macOS</strong></p>
+        <div class="code"><pre>bash DabbaDB.sh start</pre></div>
+        <p><strong>Windows</strong></p>
+        <div class="code"><pre>powershell -ExecutionPolicy Bypass -File .\DabbaDB.ps1 start</pre></div>
+        <p>The first time, this downloads the image (about 40&nbsp;MB), checks it and loads it into Docker. The database lives in the <code>dabbadb-data</code> Docker volume.</p>
+        <p>To install without the script downloading anything, save <a href="https://github.com/ashwinhprasad/DabbaDB/releases/download/artifacts/dabbadb-0.1-linux-amd64.tar.gz">the image file</a> in the same folder as the script first. It is used on Windows too.</p>
       </li>
       <li>
-        <h2 id="connect">Connect and run SQL</h2>
-        <p>Open a second shell in the same container, then start the SQL prompt.</p>
-        <div class="code"><pre>docker compose exec dev bash
-./build/dabbadb connect --port 7878</pre></div>
+        <h2 id="web-ui">Start the web UI</h2>
+        <p>The web UI is the easiest way to run SQL. With the server running, start it, then open <a href="http://127.0.0.1:8080">http://127.0.0.1:8080</a>.</p>
+        <p><strong>Linux and macOS</strong></p>
+        <div class="code"><pre>bash DabbaDB.sh web</pre></div>
+        <p><strong>Windows</strong></p>
+        <div class="code"><pre>powershell -ExecutionPolicy Bypass -File .\DabbaDB.ps1 web</pre></div>
+        <div class="aside"><p>There is no authentication or encryption. The server and the web UI listen only on <code>127.0.0.1</code>.</p></div>
+      </li>
+      <li>
+        <h2 id="connect">Or use the SQL prompt</h2>
+        <p>If you prefer a terminal, the same database is also available from a SQL prompt.</p>
+        <p><strong>Linux and macOS</strong></p>
+        <div class="code"><pre>bash DabbaDB.sh client</pre></div>
+        <p><strong>Windows</strong></p>
+        <div class="code"><pre>powershell -ExecutionPolicy Bypass -File .\DabbaDB.ps1 client</pre></div>
         <p>End each statement with <code>;</code>. Leave with <kbd>Ctrl-D</kbd> or <code>\q</code>.</p>
         <div class="code"><pre><span class="prompt">dabbadb&gt;</span> CREATE TABLE t (id INT, name VARCHAR(10));
 <span class="out">CREATE TABLE (1.15 ms)</span>
@@ -116,28 +128,24 @@ cmake --build build</pre></div>
   1 | Alice
   2 | Bob
 (2 rows) (0.47 ms)</span></pre></div>
-        <p>To run a single statement and exit, use <code>-c</code>:</p>
-        <div class="code"><pre>./build/dabbadb connect --port 7878 -c "SELECT * FROM t;"</pre></div>
-        <div class="aside"><p>The server has no authentication or encryption. Keep it on <code>127.0.0.1</code>, its default, unless you trust the network.</p></div>
       </li>
       <li>
-        <h2 id="web-ui">Try the web UI</h2>
-        <p>With the server still running, start the web UI in another shell, then open <a href="http://127.0.0.1:8080">http://127.0.0.1:8080</a>. The container shares the host network, so this works from your browser.</p>
-        <div class="code"><pre>./build/dabbadb-web --server-port 7878</pre></div>
-      </li>
-      <li>
-        <h2 id="tests">Run the tests</h2>
-        <div class="code"><pre>cd build &amp;&amp; ctest --output-on-failure</pre></div>
+        <h2 id="stop">Stop and remove</h2>
+        <p>Stop both, keeping your data. <code>start</code> brings the server back, and <code>web</code> the web UI.</p>
+        <p><strong>Linux and macOS</strong></p>
+        <div class="code"><pre>bash DabbaDB.sh stop</pre></div>
+        <p><strong>Windows</strong></p>
+        <div class="code"><pre>powershell -ExecutionPolicy Bypass -File .\DabbaDB.ps1 stop</pre></div>
+        <p><code>status</code> shows what is running and <code>help</code> lists every command. <code>remove</code> deletes the containers and keeps your data. <code>remove --data</code> also deletes the database, after asking you to type <code>yes</code>.</p>
       </li>
     </ol>
 
     <h2 id="next">Where next</h2>
-    <p>Read how the layers fit together in the <a href="index.html#layers">overview</a>, or see every option for the server and client in <a href="server-and-client.html">server and client</a>.</p>
-  
+    <p>See every option of the server, prompt and web UI in <a href="server-and-client.html">server and client</a>. To work on DabbaDB itself, see <a href="setup.html">setup</a>.</p>
   </main>
   <aside class="docs-toc" aria-label="In this page">
     <p class="toc-title">In this page</p>
-    <ul><li><a href="#before">Before you start</a></li><li><a href="#dev-container">Start the dev container</a></li><li><a href="#build">Build</a></li><li><a href="#server">Start the server</a></li><li><a href="#connect">Connect and run SQL</a></li><li><a href="#web-ui">Try the web UI</a></li><li><a href="#tests">Run the tests</a></li><li><a href="#next">Where next</a></li></ul>
+    <ul><li><a href="#before">Before you start</a></li><li><a href="#download">Download the script</a></li><li><a href="#server">Start the server</a></li><li><a href="#web-ui">Start the web UI</a></li><li><a href="#connect">Or use the SQL prompt</a></li><li><a href="#stop">Stop and remove</a></li><li><a href="#next">Where next</a></li></ul>
   </aside>
 </div>
 <footer class="site-footer">

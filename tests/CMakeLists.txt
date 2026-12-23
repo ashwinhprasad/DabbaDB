@@ -59,3 +59,10 @@ if(DABBADB_BUILD_SERVER)
         target_link_libraries(web_api_test PRIVATE server client web_core)
     endif()
 endif()
+
+# The web UI's autocomplete engine is JavaScript; tested with node, when there is one.
+find_program(NODE_EXECUTABLE node)
+if(NODE_EXECUTABLE)
+    add_test(NAME web_complete_test
+             COMMAND ${NODE_EXECUTABLE} --test ${CMAKE_CURRENT_SOURCE_DIR}/web/complete_test.mjs)
+endif()

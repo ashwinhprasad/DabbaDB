@@ -246,6 +246,30 @@ kbd {
   border-top: 1px solid var(--border);
 }
 
+/* ── autocomplete ──────────────────────────────────────── */
+
+.complete {
+  position: fixed;
+  z-index: 20;
+  width: 360px;
+  max-width: calc(100vw - 16px);
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 8px 24px rgba(20, 24, 40, .18);
+  font-size: 12.5px;
+}
+.complete[hidden] { display: none; }
+.complete-list { max-height: 220px; overflow: auto; }
+.complete-item { display: flex; align-items: baseline; gap: 10px; padding: 4px 10px; cursor: pointer; }
+.complete-item:hover { background: var(--bg-sunken); }
+.complete-item.active { background: var(--accent); color: var(--accent-text); }
+.complete-label { font-family: var(--mono); white-space: nowrap; }
+.complete-detail { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: .7; }
+.complete-kind { font-size: 11px; opacity: .7; }
+.complete-hint { padding: 4px 10px; font-size: 11px; color: var(--text-dim); border-top: 1px solid var(--border); }
+.complete-list:empty + .complete-hint { border-top: 0; }
+
 .outcome-tabs { display: flex; gap: 6px; flex-wrap: wrap; padding: 10px 14px 0; }
 .outcome-tabs button { font-size: 12.5px; padding: 3px 10px; }
 .outcome-tabs button.active { border-color: var(--accent); color: var(--accent); }

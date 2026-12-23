@@ -149,6 +149,9 @@ function renderQuery(root, params) {
   const tablesList = h('ul', { class: 'side-list' });
   const historyList = h('ul', { class: 'side-list' });
 
+  const disposeComplete = attachAutocomplete(editor, () => tables);
+  editor.addEventListener('focus', () => loadTables()); // the schema may have changed elsewhere
+
   editor.value = params.get('sql') || store(DRAFT_KEY) || '';
   editor.addEventListener('input', () => store(DRAFT_KEY, editor.value));
   editor.addEventListener('keydown', (e) => {
@@ -296,6 +299,7 @@ function renderQuery(root, params) {
   loadTables();
   connection.listeners.push(loadTables);
   if (params.get('run') === '1') run(); else editor.focus();
+  return disposeComplete;
 }
 
 /* ── Catalog page ────────────────────────────────────────── */

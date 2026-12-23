@@ -1,0 +1,60 @@
+# docker/Dockerfile.release
+#
+# The image for people who use DabbaDB, not for people who work on it: the server, the
+# SQL prompt and the web UI, already compiled. Developers use docker/Dockerfile.
+#
+#   docker build --platform linux/amd64 -f docker/Dockerfile.release -t dabbadb:0.1 .
+
+# ---- build ----------------------------------------------------------------------------
+FROM ubuntu:24.04 AS build
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# No Conan here: it only fetches GoogleTest, and tests are off.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    cmake \
+    ninja-build \
+    pkg-config \
+    libgrpc++-dev \
+    libprotobuf-dev \
+    protobuf-compiler \
+    protobuf-compiler-grpc \
+    libreadline-dev \
+    libcpp-httplib-dev \
+    nlohmann-json3-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY CMakeLists.txt ./
+COPY cmake cmake
+COPY proto proto
+COPY src src
+
+RUN cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DDABBADB_BUILD_TESTS=OFF \
+    && cmake --build build --target dabbadb dabbadb-web \
+    && strip build/dabbadb build/dabbadb-web
+
+# ---- run ------------------------------------------------------------------------------
+FROM ubuntu:24.04
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libgrpc++1.51t64 \
+    libprotobuf32t64 \
+    libreadline8t64 \
+    libcpp-httplib0.14t64 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=build /src/build/dabbadb /src/build/dabbadb-web /usr/local/bin/
+COPY --chmod=755 docker/entrypoint.sh /usr/local/bin/dabbadb-entrypoint
+
+# The database lives in /data. A new named volume takes this directory's owner.
+RUN useradd --system --create-home --home-dir /home/dabbadb dabbadb \
+    && mkdir /data && chown dabbadb:dabbadb /data
+USER dabbadb
+ENV HOME=/home/dabbadb
+VOLUME /data
+
+# Run with --network host: server on 127.0.0.1:7878, web UI on 127.0.0.1:8080.
+ENTRYPOINT ["dabbadb-entrypoint"]
+CMD ["help"]

@@ -84,7 +84,7 @@ protected:
     //
     // Recreating directory_ and dm_ (rather than just bpm_) is the point: it is
     // what proves ArrayPageDirectory's file-name registry survives a restart
-    // (see docs/bugs/001-page-directory-file-registry-not-persisted.md). Before
+    // (the registry is persisted in file_registry.dbb). Before
     // that fix, this method deliberately kept the ArrayPageDirectory instance
     // alive because its name registry was in-memory only and a real reopen
     // could not resolve a named table file.

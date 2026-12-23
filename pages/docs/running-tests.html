@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Running tests | DabbaDB docs</title>
+<meta name="description" content="How to run, filter and debug the DabbaDB test suites.">
+<link rel="icon" type="image/png" href="../assets/favicon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Caveat:wght@600;700&family=JetBrains+Mono:wght@400;600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body class="docs-page">
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap wide">
+    <a class="brand" href="../index.html"><img src="../assets/dabbadb_icon_logo.png" alt="" width="44" height="44">DabbaDB</a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="index.html" aria-current="page">Docs</a>
+      <a href="https://github.com/ashwinhprasad/DabbaDB">GitHub</a>
+    </nav>
+  </div>
+</header>
+<div class="wrap wide docs-layout">
+  <aside class="docs-side">
+    <details class="docs-menu" id="docs-menu" open>
+      <summary>Menu</summary>
+      <nav class="docs-nav" aria-label="Documentation">
+        <ul><li><a href="../index.html">Home</a></li></ul>
+        <h2>Getting started</h2>
+        <ul><li><a href="index.html">Overview</a></li><li><a href="quickstart.html">Quickstart</a></li></ul>
+        <h2>Frontend</h2>
+        <ul>
+          <li><a href="server-and-client.html">Server and client</a></li>
+          <li><a href="parser.html">DabbaDB Parser</a></li>
+          <li><a href="binder.html">DabbaDB Binder</a></li>
+        </ul>
+        <h2>Planning</h2>
+        <ul>
+          <li><a href="logical-planner.html">Logical Planner</a></li>
+          <li><a href="logical-optimizer.html">Logical Optimiser</a></li>
+          <li><a href="physical-planner.html">Physical Planner</a></li>
+        </ul>
+        <h2>Query Execution</h2>
+        <ul>
+          <li><a href="execution-model.html">Execution Model</a></li>
+        </ul>
+        <h2>Storage</h2>
+        <ul>
+          <li><a href="access-methods.html">Access Methods</a></li>
+          <li><a href="buffer-pool-manager.html">Buffer Pool Manager</a></li>
+          <li><a href="disk-manager.html">Disk Manager</a></li>
+        </ul>
+        <h2>Services</h2>
+        <ul>
+          <li><a href="system-catalog.html">System Catalog</a></li>
+          <li><a href="transactions.html">Transactions</a></li>
+        </ul>
+        <h2>Project</h2>
+        <ul>
+          <li><a href="roadmap.html">Roadmap</a></li>
+          <li><a href="running-tests.html" aria-current="page">Running tests</a></li>
+          <li><a href="https://github.com/ashwinhprasad/DabbaDB">Source code</a></li>
+        </ul>
+      </nav>
+    </details>
+  </aside>
+  <main id="main" class="doc">
+    <h1>Running tests</h1>
+    <p class="lede">The tests use GoogleTest and CTest. Run every command inside the dev container (see the <a href="quickstart.html">quickstart</a>).</p>
+
+    <h2 id="all">Run everything</h2>
+    <div class="code"><pre>cmake --build build
+cd build &amp;&amp; ctest --output-on-failure</pre></div>
+    <p>To count the tests:</p>
+    <div class="code"><pre>cd build &amp;&amp; ctest -N | tail -1</pre></div>
+
+    <h2 id="one">Run one suite</h2>
+    <p>Each suite is its own binary under <code>build/tests/</code>, named after what it tests. <code>tests/CMakeLists.txt</code> lists them all.</p>
+    <div class="code"><pre>./build/tests/buffer_pool_manager_test
+./build/tests/buffer_pool_manager_test --gtest_filter='*Eviction*'</pre></div>
+
+    <h2 id="sanitizers">Sanitizers</h2>
+    <p>The engine is concurrent, so run the suite under ThreadSanitizer now and then, in its own build directory.</p>
+    <div class="code"><pre>cmake -B build-tsan -G Ninja -DDABBADB_SANITIZE_THREAD=ON \
+      -DCMAKE_TOOLCHAIN_FILE=build/conan_toolchain.cmake
+cmake --build build-tsan
+cd build-tsan &amp;&amp; ctest --output-on-failure</pre></div>
+
+    <h2 id="gdb">Debug with VS Code</h2>
+    <ol>
+      <li>Install the C/C++ and Dev Containers extensions.</li>
+      <li>Run <code>docker compose up -d</code>, then <strong>Dev Containers: Attach to Running Container</strong> and open <code>/workspace</code>.</li>
+      <li>In <strong>Run and Debug</strong>, pick a configuration from <code>.vscode/launch.json</code> and press F5.</li>
+    </ol>
+
+    <h2 id="dlog">Debug logging</h2>
+    <p><code>DLOG(fmt, ...)</code> from <code>common/debug.h</code> writes to <code>stderr</code> with the file and line. It is silent unless <code>DABBADB_DEBUG</code> is set, and needs no rebuild.</p>
+    <div class="code"><pre>DABBADB_DEBUG=1 ./build/tests/buffer_pool_manager_test</pre></div>
+  </main>
+  <aside class="docs-toc" aria-label="In this page">
+    <p class="toc-title">In this page</p>
+    <ul><li><a href="#all">Run everything</a></li><li><a href="#one">Run one suite</a></li><li><a href="#sanitizers">Sanitizers</a></li><li><a href="#gdb">Debug with VS Code</a></li><li><a href="#dlog">Debug logging</a></li></ul>
+  </aside>
+</div>
+<footer class="site-footer">
+  <div class="wrap wide"><p>DabbaDB is a learning project and is not production-ready.</p></div>
+</footer>
+<script src="../assets/site.js"></script>
+</body>
+</html>

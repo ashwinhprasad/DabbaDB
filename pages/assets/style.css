@@ -305,3 +305,20 @@ section { margin-top: 4rem; }
 .map-figure .stepper-stage { overflow-x: auto; }
 details.map-list { margin: 1rem 0 1.5rem; max-width: 46rem; }
 details.map-list summary { cursor: pointer; font-weight: 700; padding: .3rem 0; }
+
+/* the roadmap tree (roadmap.js) */
+.roadmap { margin: 1.5rem 0 2rem; }
+.roadmap-controls, .roadmap-stage { display: none; }
+.roadmap.drawn .roadmap-list { display: none; }
+.roadmap.drawn .roadmap-controls { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-bottom: 1rem; }
+.roadmap.drawn .roadmap-controls .note { margin-left: .5rem; }
+.roadmap.drawn .roadmap-stage { display: block; overflow-x: auto; }
+.roadmap-list small { display: block; color: var(--ink-soft); }
+.roadmap-stage svg { display: block; height: auto; }
+.roadmap-toggle { cursor: pointer; }
+.roadmap-toggle:hover { opacity: .8; }
+.roadmap-toggle:focus { outline: none; }
+.roadmap-toggle:focus-visible { outline: 3px solid var(--pencil); outline-offset: 2px; }
+@media (min-width: 60rem) {
+  .docs-layout.no-toc .doc { grid-column: 2 / -1; }
+}

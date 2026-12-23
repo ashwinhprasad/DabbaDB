@@ -47,7 +47,7 @@ struct ScanPageResult {
 // A table's identity IS tableId() — the LogicalPageId of its header page.
 // TableHeap itself has no notion of a table name; callers remember tableId()
 // (and file_name) across a create()/open() pair, typically via
-// catalog::SystemCatalog (see docs/catalog/system-catalog.md).
+// catalog::SystemCatalog (see pages/docs/system-catalog.html).
 class TableHeap {
 public:
     // An invalid sentinel, required so Result<TableHeap> can value-initialize.

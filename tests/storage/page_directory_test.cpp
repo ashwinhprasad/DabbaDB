@@ -138,7 +138,7 @@ TEST_F(PageDirectoryTest, DifferentNamesGetDifferentFiles) {
 // ─── Persistence (BUG-001) ────────────────────────────────────────────────────
 //
 // These tests reopen a directory that has NAMED files in it -- exactly the gap
-// docs/bugs/001-page-directory-file-registry-not-persisted.md identified: every
+// behind an old bug: every
 // other reopen test in this file used allocateInFile() with a single name, but
 // none of them previously survived a genuine process restart because the name
 // registry lived only in memory.

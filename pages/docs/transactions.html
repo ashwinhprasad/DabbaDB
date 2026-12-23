@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Transactions | DabbaDB docs</title>
+<meta name="description" content="How DabbaDB runs transactions: sessions, locks, isolation and rollback.">
+<link rel="icon" type="image/png" href="../assets/favicon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Caveat:wght@600;700&family=JetBrains+Mono:wght@400;600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body class="docs-page">
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap wide">
+    <a class="brand" href="../index.html"><img src="../assets/dabbadb_icon_logo.png" alt="" width="44" height="44">DabbaDB</a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="index.html" aria-current="page">Docs</a>
+      <a href="https://github.com/ashwinhprasad/DabbaDB">GitHub</a>
+    </nav>
+  </div>
+</header>
+<div class="wrap wide docs-layout">
+  <aside class="docs-side">
+    <details class="docs-menu" id="docs-menu" open>
+      <summary>Menu</summary>
+      <nav class="docs-nav" aria-label="Documentation">
+        <ul><li><a href="../index.html">Home</a></li></ul>
+        <h2>Getting started</h2>
+        <ul><li><a href="index.html">Overview</a></li><li><a href="quickstart.html">Quickstart</a></li></ul>
+        <h2>Frontend</h2>
+        <ul>
+          <li><a href="server-and-client.html">Server and client</a></li>
+          <li><a href="parser.html">DabbaDB Parser</a></li>
+          <li><a href="binder.html">DabbaDB Binder</a></li>
+        </ul>
+        <h2>Planning</h2>
+        <ul>
+          <li><a href="logical-planner.html">Logical Planner</a></li>
+          <li><a href="logical-optimizer.html">Logical Optimiser</a></li>
+          <li><a href="physical-planner.html">Physical Planner</a></li>
+        </ul>
+        <h2>Query Execution</h2>
+        <ul>
+          <li><a href="execution-model.html">Execution Model</a></li>
+        </ul>
+        <h2>Storage</h2>
+        <ul>
+          <li><a href="access-methods.html">Access Methods</a></li>
+          <li><a href="buffer-pool-manager.html">Buffer Pool Manager</a></li>
+          <li><a href="disk-manager.html">Disk Manager</a></li>
+        </ul>
+        <h2>Services</h2>
+        <ul>
+          <li><a href="system-catalog.html">System Catalog</a></li>
+          <li><a href="transactions.html" aria-current="page">Transactions</a></li>
+        </ul>
+        <h2>Project</h2>
+        <ul>
+          <li><a href="roadmap.html">Roadmap</a></li>
+          <li><a href="running-tests.html">Running tests</a></li>
+          <li><a href="https://github.com/ashwinhprasad/DabbaDB">Source code</a></li>
+        </ul>
+      </nav>
+    </details>
+  </aside>
+  <main id="main" class="doc">
+    <h1>Transactions</h1>
+    <p class="lede">Every statement runs in a transaction. The model is pessimistic and lock based, with repeatable read isolation.</p>
+
+    <h2 id="sessions">Sessions</h2>
+    <ul>
+      <li>A statement sent without a transaction id is <em>autocommit</em>: it runs in a fresh transaction that commits, or rolls back if it fails.</li>
+      <li><code>BEGIN [TRANSACTION]</code> returns a <code>transaction_id</code>. Send it with each later statement. <code>COMMIT</code>, <code>END</code> and <code>ROLLBACK</code> finish it.</li>
+      <li>The id names the session, not the connection. The SQL prompt remembers it for you; HTTP clients send it in the request.</li>
+      <li>A statement that fails inside a transaction rolls the whole transaction back, and the id stops working.</li>
+      <li>Nested <code>BEGIN</code> is refused.</li>
+    </ul>
+
+    <h2 id="locks">Locks</h2>
+    <p>The lock manager does multigranularity locking (<code>IS IX S SIX X</code>) on three kinds of thing: the catalog, a table and a row.</p>
+    <div class="table-wrap"><table>
+<thead><tr><th>Operation</th><th>Catalog</th><th>Table</th><th>Row</th></tr></thead>
+<tbody>
+<tr><td>Read a row</td><td>S</td><td>IS</td><td>S</td></tr>
+<tr><td>Insert, update, delete</td><td>S</td><td>IX</td><td>X</td></tr>
+<tr><td><code>CREATE TABLE</code></td><td>X</td><td></td><td></td></tr>
+</tbody></table></div>
+    <ul>
+      <li>Locks are held until the transaction ends (strict two-phase locking).</li>
+      <li>Requests queue first in, first out, and a request never overtakes an earlier incompatible one. A held lock is upgraded in place.</li>
+      <li>A wait ends with <code>LockTimeout</code> after 5 seconds by default, or at once if the transaction is rolled back or the database shuts down.</li>
+      <li>A thread never waits for a lock while it holds a page latch. Debug builds abort if it tries.</li>
+    </ul>
+
+    <h2 id="isolation">Isolation</h2>
+    <p>A scan with a <code>WHERE</code> clause locks only the rows that match, shared for a read and exclusive for <code>UPDATE</code> or <code>DELETE</code>. A row another transaction is writing is waited for, then read again and checked against the predicate, so a scan never acts on uncommitted data.</p>
+    <p>Returned rows stay locked until commit, so reading them again gives the same values. Rows that did not match are not locked, and there are no range locks, so running a query twice can return extra rows (phantoms). Repeatable read allows that.</p>
+
+    <h2 id="deadlocks">Deadlocks</h2>
+    <p>Deadlock detection is not implemented yet. <code>DeadlockDetector</code> is an empty skeleton, and the lock manager can already list who waits for whom. Until then the lock timeout is what breaks a deadlock.</p>
+
+    <h2 id="undo">Undo and rollback</h2>
+    <p>Before a row changes, the heap saves the old bytes of that row's slot in the transaction's undo log. Rollback applies the records newest first. It restores slots, not whole pages, because other transactions may be changing neighbouring rows.</p>
+    <p>The log lives in memory. Past 8 MiB it moves to <code>tmp/undo_&lt;id&gt;.txn</code> in the data directory, and the file is deleted when the transaction ends. <code>CREATE TABLE</code> is transactional too.</p>
+
+    <h2 id="limits">Limits</h2>
+    <ul>
+      <li>No write-ahead log. Pages of an uncommitted transaction may reach disk and the undo log is not durable, so a crash mid-transaction is not recovered. A clean shutdown rolls open transactions back.</li>
+      <li>No deadlock detection and no idle-session timeout.</li>
+    </ul>
+    <p>See the <a href="roadmap.html">roadmap</a> for what comes next.</p>
+  </main>
+  <aside class="docs-toc" aria-label="In this page">
+    <p class="toc-title">In this page</p>
+    <ul><li><a href="#sessions">Sessions</a></li><li><a href="#locks">Locks</a></li><li><a href="#isolation">Isolation</a></li><li><a href="#deadlocks">Deadlocks</a></li><li><a href="#undo">Undo and rollback</a></li><li><a href="#limits">Limits</a></li></ul>
+  </aside>
+</div>
+<footer class="site-footer">
+  <div class="wrap wide"><p>DabbaDB is a learning project and is not production-ready.</p></div>
+</footer>
+<script src="../assets/site.js"></script>
+</body>
+</html>

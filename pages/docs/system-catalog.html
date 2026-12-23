@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System Catalog | DabbaDB docs</title>
+<meta name="description" content="How DabbaDB records which tables exist and what their columns are.">
+<link rel="icon" type="image/png" href="../assets/favicon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Caveat:wght@600;700&family=JetBrains+Mono:wght@400;600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body class="docs-page">
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap wide">
+    <a class="brand" href="../index.html"><img src="../assets/dabbadb_icon_logo.png" alt="" width="44" height="44">DabbaDB</a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="index.html" aria-current="page">Docs</a>
+      <a href="https://github.com/ashwinhprasad/DabbaDB">GitHub</a>
+    </nav>
+  </div>
+</header>
+<div class="wrap wide docs-layout">
+  <aside class="docs-side">
+    <details class="docs-menu" id="docs-menu" open>
+      <summary>Menu</summary>
+      <nav class="docs-nav" aria-label="Documentation">
+        <ul><li><a href="../index.html">Home</a></li></ul>
+        <h2>Getting started</h2>
+        <ul><li><a href="index.html">Overview</a></li><li><a href="quickstart.html">Quickstart</a></li></ul>
+        <h2>Frontend</h2>
+        <ul>
+          <li><a href="server-and-client.html">Server and client</a></li>
+          <li><a href="parser.html">DabbaDB Parser</a></li>
+          <li><a href="binder.html">DabbaDB Binder</a></li>
+        </ul>
+        <h2>Planning</h2>
+        <ul>
+          <li><a href="logical-planner.html">Logical Planner</a></li>
+          <li><a href="logical-optimizer.html">Logical Optimiser</a></li>
+          <li><a href="physical-planner.html">Physical Planner</a></li>
+        </ul>
+        <h2>Query Execution</h2>
+        <ul>
+          <li><a href="execution-model.html">Execution Model</a></li>
+        </ul>
+        <h2>Storage</h2>
+        <ul>
+          <li><a href="access-methods.html">Access Methods</a></li>
+          <li><a href="buffer-pool-manager.html">Buffer Pool Manager</a></li>
+          <li><a href="disk-manager.html">Disk Manager</a></li>
+        </ul>
+        <h2>Services</h2>
+        <ul>
+          <li><a href="system-catalog.html" aria-current="page">System Catalog</a></li>
+          <li><a href="transactions.html">Transactions</a></li>
+        </ul>
+        <h2>Project</h2>
+        <ul>
+          <li><a href="roadmap.html">Roadmap</a></li>
+          <li><a href="running-tests.html">Running tests</a></li>
+          <li><a href="https://github.com/ashwinhprasad/DabbaDB">Source code</a></li>
+        </ul>
+      </nav>
+    </details>
+  </aside>
+  <main id="main" class="doc">
+    <h1>System Catalog</h1>
+    <p class="lede">The catalog answers two questions: which tables exist, and what does each one look like. It keeps the answers in two ordinary heap tables.</p>
+
+    <h2 id="tables">The two tables</h2>
+    <p>Both live in <code>system.dbb</code> in the data directory.</p>
+    <h3>dabbadb_tables</h3>
+    <div class="table-wrap"><table>
+<thead><tr><th>Column</th><th>Type</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td>table_id</td><td>INT64</td><td>Page id of the table's header page</td></tr>
+<tr><td>table_name</td><td>VARCHAR(63)</td><td>The table's name</td></tr>
+<tr><td>file_name</td><td>VARCHAR(63)</td><td>The file that holds its pages</td></tr>
+</tbody></table></div>
+    <h3>dabbadb_columns</h3>
+    <div class="table-wrap"><table>
+<thead><tr><th>Column</th><th>Type</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td>table_id</td><td>INT64</td><td>Which table the column belongs to</td></tr>
+<tr><td>column_name</td><td>VARCHAR(63)</td><td>The column's name</td></tr>
+<tr><td>column_type</td><td>INT32</td><td>The column type, as a number</td></tr>
+<tr><td>column_length</td><td>INT32</td><td>Width of CHAR or VARCHAR, otherwise 0</td></tr>
+<tr><td>ordinal_position</td><td>INT32</td><td>Position in the table, from 0</td></tr>
+</tbody></table></div>
+
+    <h2 id="bootstrap">The bootstrap problem</h2>
+    <p>The catalog remembers where every table is, so nothing can remember where the catalog is. DabbaDB fixes it by convention: these two tables are the first ever created in a new database. Each takes a header page and a data page, so <code>dabbadb_tables</code> is always at page 0 and <code>dabbadb_columns</code> at page 2.</p>
+    <p><code>bootstrap()</code> creates them in an empty database and fails with <code>CatalogCorrupted</code> otherwise. <code>open()</code> reopens them at those fixed pages.</p>
+
+    <h2 id="api">Operations</h2>
+    <div class="table-wrap"><table>
+<thead><tr><th>Call</th><th>What it does</th></tr></thead>
+<tbody>
+<tr><td><code>registerTable</code></td><td>Records a table that was already created. Fails with <code>DuplicateTable</code> if the name is taken.</td></tr>
+<tr><td><code>listTables</code></td><td>Returns every registered name. The two system tables are not listed.</td></tr>
+<tr><td><code>getTableInfo</code></td><td>Returns a table's id, file and columns in order. Fails with <code>TableNotFound</code>.</td></tr>
+<tr><td><code>systemTables</code></td><td>Describes the two catalog tables themselves.</td></tr>
+</tbody></table></div>
+    <p>A lookup is a full scan of both tables, so the binder looks each table up once per statement.</p>
+
+    <h2 id="locking">Locking</h2>
+    <p>Lookups take a shared lock on the catalog and <code>CREATE TABLE</code> takes an exclusive one, so no transaction sees a half-created table. See <a href="transactions.html#locks">locks</a>.</p>
+  </main>
+  <aside class="docs-toc" aria-label="In this page">
+    <p class="toc-title">In this page</p>
+    <ul><li><a href="#tables">The two tables</a></li><li><a href="#bootstrap">The bootstrap problem</a></li><li><a href="#api">Operations</a></li><li><a href="#locking">Locking</a></li></ul>
+  </aside>
+</div>
+<footer class="site-footer">
+  <div class="wrap wide"><p>DabbaDB is a learning project and is not production-ready.</p></div>
+</footer>
+<script src="../assets/site.js"></script>
+</body>
+</html>

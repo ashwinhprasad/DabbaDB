@@ -1,6 +1,6 @@
 # src/access_method/CMakeLists.txt
 #
-# Access methods sit above the storage engine (see docs/architecture.md):
+# Access methods sit above the storage engine (see pages/docs/index.html):
 #
 #   access_method_schema  -- Column, Schema, Row (schema-driven row (de)serialization)
 #   access_method_heap    -- RID, heap_page layout, TableHeap, TableIterator

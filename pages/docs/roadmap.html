@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Roadmap | DabbaDB docs</title>
+<meta name="description" content="What DabbaDB does not do yet and plans to add, shown as a tree.">
+<link rel="icon" type="image/png" href="../assets/favicon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Caveat:wght@600;700&family=JetBrains+Mono:wght@400;600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body class="docs-page">
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap wide">
+    <a class="brand" href="../index.html"><img src="../assets/dabbadb_icon_logo.png" alt="" width="44" height="44">DabbaDB</a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="index.html" aria-current="page">Docs</a>
+      <a href="https://github.com/ashwinhprasad/DabbaDB">GitHub</a>
+    </nav>
+  </div>
+</header>
+<div class="wrap wide docs-layout no-toc">
+  <aside class="docs-side">
+    <details class="docs-menu" id="docs-menu" open>
+      <summary>Menu</summary>
+      <nav class="docs-nav" aria-label="Documentation">
+        <ul><li><a href="../index.html">Home</a></li></ul>
+        <h2>Getting started</h2>
+        <ul><li><a href="index.html">Overview</a></li><li><a href="quickstart.html">Quickstart</a></li></ul>
+        <h2>Frontend</h2>
+        <ul>
+          <li><a href="server-and-client.html">Server and client</a></li>
+          <li><a href="parser.html">DabbaDB Parser</a></li>
+          <li><a href="binder.html">DabbaDB Binder</a></li>
+        </ul>
+        <h2>Planning</h2>
+        <ul>
+          <li><a href="logical-planner.html">Logical Planner</a></li>
+          <li><a href="logical-optimizer.html">Logical Optimiser</a></li>
+          <li><a href="physical-planner.html">Physical Planner</a></li>
+        </ul>
+        <h2>Query Execution</h2>
+        <ul>
+          <li><a href="execution-model.html">Execution Model</a></li>
+        </ul>
+        <h2>Storage</h2>
+        <ul>
+          <li><a href="access-methods.html">Access Methods</a></li>
+          <li><a href="buffer-pool-manager.html">Buffer Pool Manager</a></li>
+          <li><a href="disk-manager.html">Disk Manager</a></li>
+        </ul>
+        <h2>Services</h2>
+        <ul>
+          <li><a href="system-catalog.html">System Catalog</a></li>
+          <li><a href="transactions.html">Transactions</a></li>
+        </ul>
+        <h2>Project</h2>
+        <ul>
+          <li><a href="roadmap.html" aria-current="page">Roadmap</a></li>
+          <li><a href="running-tests.html">Running tests</a></li>
+          <li><a href="https://github.com/ashwinhprasad/DabbaDB">Source code</a></li>
+        </ul>
+      </nav>
+    </details>
+  </aside>
+  <main id="main" class="doc">
+    <h1>Roadmap</h1>
+    <p class="lede">DabbaDB does not do these yet. They will be taken up in the future.</p>
+
+    <figure class="roadmap">
+      <div class="roadmap-controls">
+        <button type="button" class="stepper-btn" data-roadmap="open">Expand all</button>
+        <button type="button" class="stepper-btn" data-roadmap="close">Collapse all</button>
+        <span class="note">click a box to open or close it</span>
+      </div>
+      <div class="roadmap-stage" role="group" aria-label="Roadmap tree"></div>
+      <!-- The roadmap itself. roadmap.js draws the tree from this list, so edit it here.
+           A feature's <small> is its description;
+           data-g picks a module's colour; data-open makes a module or group start open. -->
+      <ul class="roadmap-list">
+        <li>DabbaDB
+          <ul>
+            <li data-g="e" data-open>Query optimiser
+              <ul>
+                <li data-open>Statistics and cost
+                  <ul>
+                    <li>Table statistics<small>Keep row counts and value spread for every column. Today the optimiser knows nothing about the data it plans over.</small></li>
+                    <li>Cardinality estimation<small>Predict how many rows each step will return, so the planner can judge which parts of a query are expensive.</small></li>
+                    <li>Cost model<small>Give every candidate plan a price in page reads and CPU work, then pick the cheapest instead of following the query as written.</small></li>
+                  </ul>
+                </li>
+                <li data-open>Join ordering
+                  <ul>
+                    <li>Heuristics<small>Rules of thumb such as joining the smaller input first. Today tables are joined in the order the query lists them.</small></li>
+                    <li>Dynamic programming<small>Build the best plan for small sets of tables and reuse it for larger ones, to search join orders without trying every one.</small></li>
+                  </ul>
+                </li>
+              </ul>
+            </li>
+            <li data-g="f">Query execution
+              <ul>
+                <li>Processing model
+                  <ul>
+                    <li>Batched execution<small>Operators will hand over many rows per call, not one as in the current Volcano model, cutting the overhead per row.</small></li>
+                    <li>Parallel execution<small>Split the work of a single query across several threads, so large scans, joins and aggregations can use more cores.</small></li>
+                  </ul>
+                </li>
+                <li>Algorithms
+                  <ul>
+                    <li>Joins
+                      <ul>
+                        <li>Hash join<small>Build a hash table on one input and probe it with the other. A faster choice for equality joins than nested loops.</small></li>
+                        <li>Sort-merge join<small>Sort both inputs on the join key and walk them together. Works well when the data is large or already sorted.</small></li>
+                        <li>Index nested loop join<small>For each outer row, look up its matches through an index instead of scanning the whole inner table again.</small></li>
+                      </ul>
+                    </li>
+                    <li>Aggregation
+                      <ul>
+                        <li>Hash aggregation<small>Collect groups in a hash table as rows arrive. Today every GROUP BY has to sort its input first.</small></li>
+                      </ul>
+                    </li>
+                  </ul>
+                </li>
+              </ul>
+            </li>
+            <li data-g="x">Transactions
+              <ul>
+                <li>Isolation levels
+                  <ul>
+                    <li>Read uncommitted<small>The loosest level: a transaction may read changes that others have not committed yet. Today only repeatable read exists.</small></li>
+                    <li>Read committed<small>Each statement sees only committed data, and read locks can be released early so writers wait less.</small></li>
+                    <li>Serializable<small>The strictest level: transactions behave as if they ran one at a time. It also rules out phantom rows.</small></li>
+                  </ul>
+                </li>
+                <li>Concurrency control
+                  <ul>
+                    <li>Optimistic<small>Let transactions run without waiting on locks and check for conflicts at commit. Today all concurrency control uses locks.</small></li>
+                  </ul>
+                </li>
+              </ul>
+            </li>
+            <li data-g="c">Storage
+              <ul>
+                <li>Indexes
+                  <ul>
+                    <li>B+tree<small>An ordered, page-based tree that finds a key or a range of keys without reading the whole table.</small></li>
+                    <li>Secondary indexes<small>Indexes on any column you choose, kept up to date as rows are inserted, updated and deleted.</small></li>
+                    <li>Index scan<small>An operator that reads only the matching rows through an index. Today every read is a full table scan.</small></li>
+                  </ul>
+                </li>
+                <li>Space
+                  <ul>
+                    <li>Data compression<small>Shrink pages on disk so tables take less space and each page read brings back more rows.</small></li>
+                    <li>Data encoding<small>Store repeated or predictable values compactly, for example with dictionary or run-length encoding.</small></li>
+                  </ul>
+                </li>
+              </ul>
+            </li>
+            <li data-g="d">SQL
+              <ul>
+                <li>Queries
+                  <ul>
+                    <li>ORDER BY<small>Sort results by the columns you name. The engine already has a sort operator, but SQL cannot ask for it yet.</small></li>
+                    <li>LIMIT / OFFSET<small>Return only part of a result, such as the first ten rows or the page that follows them.</small></li>
+                    <li>DISTINCT<small>Remove duplicate rows from a result. The parser accepts it today, but the engine cannot run it yet.</small></li>
+                    <li>UNION<small>Combine the rows of two SELECT statements into one result.</small></li>
+                    <li>Subqueries<small>Use the result of one query inside another, for example in a WHERE or FROM clause.</small></li>
+                    <li>Outer joins<small>LEFT, RIGHT and FULL joins that keep rows with no match. Only inner and cross joins work today.</small></li>
+                  </ul>
+                </li>
+                <li>Values
+                  <ul>
+                    <li>NULL<small>A way to say a value is missing, with three-valued logic in conditions and aggregates.</small></li>
+                    <li>IN / LIKE / BETWEEN<small>Shorter ways to test whether a value is in a list, matches a text pattern or falls within a range.</small></li>
+                    <li>Date and decimal types<small>Columns for calendar dates and exact decimal numbers, alongside the integer, double, boolean and string types.</small></li>
+                  </ul>
+                </li>
+                <li>Schema
+                  <ul>
+                    <li>Constraints<small>Primary keys, unique and not null rules that the database enforces on every write.</small></li>
+                    <li>DROP TABLE<small>Remove a table, its catalog entry and its file. The statement parses today, but the catalog cannot remove a table.</small></li>
+                  </ul>
+                </li>
+              </ul>
+            </li>
+            <li data-g="a">Durability and recovery
+              <ul>
+                <li>Write-ahead log<small>Record every change in a log before the data pages are written, the base for surviving a crash.</small></li>
+                <li>Crash recovery<small>On restart, redo committed work and undo unfinished transactions. Today a crash in mid transaction is not repaired.</small></li>
+                <li>fsync<small>Force committed data onto the disk itself, so it survives a power failure and not only a process crash.</small></li>
+                <li>Deadlock detection<small>Find cycles of transactions waiting on each other and abort one at once. Today a lock timeout breaks them.</small></li>
+                <li>Savepoints<small>Mark a point inside a transaction and roll back to it without losing the work done before.</small></li>
+              </ul>
+            </li>
+            <li data-g="b">Server and tooling
+              <ul>
+                <li>EXPLAIN<small>Show the plan chosen for a query, so you can see which operators will run and in what order.</small></li>
+                <li>Authentication and TLS<small>Require users to sign in and encrypt the connection. Today anyone who can reach the server can run any SQL.</small></li>
+                <li>Streaming results<small>Send rows to the client as they are produced. Today a SELECT returns at most 5,000 rows in one reply.</small></li>
+                <li>Prepared statements<small>Parse and plan a statement once, then run it many times with different values.</small></li>
+              </ul>
+            </li>
+          </ul>
+        </li>
+      </ul>
+    </figure>
+  </main>
+</div>
+<footer class="site-footer">
+  <div class="wrap wide"><p>DabbaDB is a learning project and is not production-ready.</p></div>
+</footer>
+<script src="../assets/rough.js"></script>
+<script src="../assets/tree.js"></script>
+<script src="../assets/roadmap.js"></script>
+<script src="../assets/site.js"></script>
+</body>
+</html>

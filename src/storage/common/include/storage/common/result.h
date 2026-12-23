@@ -31,7 +31,7 @@ struct Error {
         CatalogCorrupted,     // catalog bootstrap/open invariant violated
         Internal,             // an unexpected internal failure (e.g. a retry limit was exceeded)
 
-        // Query execution (see docs/execution/).
+        // Query execution (see pages/docs/execution-model.html).
         TypeMismatch,           // an expression compared/combined incompatible value types
         ColumnNotFound,         // no column with the requested name in this schema
         PlanInvalid,            // a malformed plan tree: null child, wrong arity, bad arg counts

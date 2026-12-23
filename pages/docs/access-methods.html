@@ -52,9 +52,15 @@
           <li><a href="buffer-pool-manager.html">Buffer Pool Manager</a></li>
           <li><a href="disk-manager.html">Disk Manager</a></li>
         </ul>
+        <h2>Services</h2>
+        <ul>
+          <li><a href="system-catalog.html">System Catalog</a></li>
+          <li><a href="transactions.html">Transactions</a></li>
+        </ul>
         <h2>Project</h2>
         <ul>
-          <li><a href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/running-tests.md">Running tests</a></li>
+          <li><a href="roadmap.html">Roadmap</a></li>
+          <li><a href="running-tests.html">Running tests</a></li>
           <li><a href="https://github.com/ashwinhprasad/DabbaDB">Source code</a></li>
         </ul>
       </nav>
@@ -220,7 +226,7 @@
         <tr><td><code>begin()</code></td><td>A <code>TableIterator</code> over every live row.</td></tr>
       </tbody>
     </table></div>
-    <p>Every operation optionally takes the statement's transaction. With one, the heap takes the table-level intention lock, locks the rows it reads or writes, and records the old version of each row it changes so the change can be undone. Without one, nothing is locked. The locking rules are described in the <a href="https://github.com/ashwinhprasad/DabbaDB/blob/master/docs/transactions.md">transactions guide</a>.</p>
+    <p>Every operation optionally takes the statement's transaction. With one, the heap takes the table-level intention lock, locks the rows it reads or writes, and records the old version of each row it changes so the change can be undone. Without one, nothing is locked. The locking rules are described in the <a href="transactions.html">transactions guide</a>.</p>
     <script src="../assets/rough.js"></script>
     <script src="../assets/tree.js"></script>
     <script src="../assets/stepper.js"></script>
